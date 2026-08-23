@@ -5450,12 +5450,6 @@ export default function App() {
                   </option>
                 ))}
               </select>
-              {companionToolbar && !isRunning && (
-                <p className="itc-studio-hint itc-latency-hint">
-                  Smoothest calls: 480p–720p, select <strong>InspireTech Camera</strong> directly (avoid OBS window capture).
-                  WhatsApp Desktop cannot see this camera — use WhatsApp Web in Chrome instead.
-                </p>
-              )}
             </div>
             <div style={styles.actionRow} className="itc-action-row itc-desktop-action-row">
               <button

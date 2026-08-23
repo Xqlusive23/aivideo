@@ -2695,19 +2695,6 @@ body {
   text-align: center;
 }
 
-.itc-latency-hint {
-  margin: 8px 0 0;
-  max-width: 22rem;
-  text-align: left;
-  font-size: 0.75rem;
-  line-height: 1.4;
-}
-
-.itc-latency-hint strong {
-  color: var(--itc-text);
-  font-weight: 600;
-}
-
 .itc-network-hint.is-fair {
   color: var(--itc-amber);
 }
