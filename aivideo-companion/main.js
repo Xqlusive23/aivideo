@@ -80,8 +80,8 @@ ipcMain.on("inspiretech:frame", (_event, arrayBuffer) => {
   sendFrameToFeeder(Buffer.from(arrayBuffer));
 });
 
-ipcMain.handle("inspiretech:feeder:configure", (_event, { width, height } = {}) => {
-  return configureFeeder(width, height);
+ipcMain.handle("inspiretech:feeder:configure", (_event, { width, height, fps } = {}) => {
+  return configureFeeder(width, height, fps);
 });
 
 ipcMain.handle("inspiretech:feeder:start", async () => {

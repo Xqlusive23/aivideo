@@ -23,8 +23,8 @@ contextBridge.exposeInMainWorld("inspiretechCompanion", {
   sendFrame: (arrayBuffer) => {
     ipcRenderer.send("inspiretech:frame", arrayBuffer);
   },
-  configureVirtualCam: ({ width, height }) =>
-    ipcRenderer.invoke("inspiretech:feeder:configure", { width, height }),
+  configureVirtualCam: ({ width, height, fps }) =>
+    ipcRenderer.invoke("inspiretech:feeder:configure", { width, height, fps }),
   startVirtualCamFeeder: () => ipcRenderer.invoke("inspiretech:feeder:start"),
   startAudio: (sampleRate) => {
     ipcRenderer.send("inspiretech:audio-start", sampleRate);

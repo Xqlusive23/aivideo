@@ -3,11 +3,12 @@ const { VIRTUAL_CAMERA_NAME, getFeederCommand } = require("./paths");
 
 const DEFAULT_WIDTH = 1280;
 const DEFAULT_HEIGHT = 720;
-const FRAME_FPS = 20;
+const DEFAULT_FPS = 30;
 
 let pythonFeeder = null;
 let frameWidth = DEFAULT_WIDTH;
 let frameHeight = DEFAULT_HEIGHT;
+let frameFps = DEFAULT_FPS;
 let stdinBroken = false;
 let writePaused = false;
 let pendingFrame = null;
@@ -27,9 +28,10 @@ function attachStdinGuards(child) {
   });
 }
 
-function startFeeder(width = frameWidth, height = frameHeight) {
+function startFeeder(width = frameWidth, height = frameHeight, fps = frameFps) {
   frameWidth = width;
   frameHeight = height;
+  frameFps = Math.max(10, Math.min(30, Number(fps) || DEFAULT_FPS));
   stopFeeder();
   stdinBroken = false;
   writePaused = false;
@@ -50,7 +52,7 @@ function startFeeder(width = frameWidth, height = frameHeight) {
     "--height",
     String(frameHeight),
     "--fps",
-    String(FRAME_FPS),
+    String(frameFps),
     "--device",
     VIRTUAL_CAMERA_NAME,
   ];
@@ -83,23 +85,25 @@ function startFeeder(width = frameWidth, height = frameHeight) {
     }
   });
 
-  console.log(`[feeder] Virtual camera started at ${frameWidth}x${frameHeight}@${FRAME_FPS}fps`);
+  console.log(`[feeder] Virtual camera started at ${frameWidth}x${frameHeight}@${frameFps}fps`);
   return true;
 }
 
-function configureFeeder(width, height) {
+function configureFeeder(width, height, fps = frameFps) {
   const nextWidth = Number(width) || DEFAULT_WIDTH;
   const nextHeight = Number(height) || DEFAULT_HEIGHT;
+  const nextFps = Math.max(10, Math.min(30, Number(fps) || DEFAULT_FPS));
   if (
     pythonFeeder &&
     !pythonFeeder.killed &&
     !stdinBroken &&
     nextWidth === frameWidth &&
-    nextHeight === frameHeight
+    nextHeight === frameHeight &&
+    nextFps === frameFps
   ) {
     return true;
   }
-  return startFeeder(nextWidth, nextHeight);
+  return startFeeder(nextWidth, nextHeight, nextFps);
 }
 
 function flushPendingFrame() {
@@ -159,7 +163,7 @@ function stopFeeder() {
 }
 
 function getFeederDimensions() {
-  return { width: frameWidth, height: frameHeight };
+  return { width: frameWidth, height: frameHeight, fps: frameFps };
 }
 
 module.exports = {

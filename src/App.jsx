@@ -134,14 +134,15 @@ function resolveLocalPreviewMirror(stream) {
   return resolveDecartMirrorMode(stream) !== false;
 }
 
-function drawVideoFrame(ctx, video, destWidth, destHeight, fit = "cover") {
+function drawVideoFrame(ctx, video, destWidth, destHeight, fit = "cover", options = {}) {
+  const { fast = false } = options;
   const srcW = video.videoWidth;
   const srcH = video.videoHeight;
   if (!srcW || !srcH) return;
 
   ctx.imageSmoothingEnabled = true;
   if (typeof ctx.imageSmoothingQuality !== "undefined") {
-    ctx.imageSmoothingQuality = "high";
+    ctx.imageSmoothingQuality = fast ? "medium" : "high";
   }
 
   ctx.fillStyle = "#000";
@@ -679,6 +680,7 @@ export default function App() {
   const sceneCompositeCacheRef = useRef(new Map());
   const decartSetGuardRef = useRef({ inFlight: false, lastKey: "", lastAt: 0, reconnectAt: 0 });
   const fpsIntervalRef = useRef(null);
+  const outputMetricsRef = useRef({ frameTimes: [] });
   const clockTimerRef = useRef(null); // the local 5-min UX countdown (not billing)
   const heartbeatTimerRef = useRef(null); // the real billing tick, talking to the server
   const billingSessionIdRef = useRef(null);
@@ -1733,21 +1735,32 @@ export default function App() {
   // Electron app (see /companion-app), which is what feeds these frames
   // into a real system virtual camera via Unity Capture. Nothing here
   // affects regular web use at all.
-  // Match Decart output quality (incl. 1080p). Feeder stdin is backpressure-safe
-  // in companion ≥0.3.24 — do not soft-cap below the reference / output size.
-  const COMPANION_LIVE_FPS = 24;
-  // Idle can stay low — the native feeder repeats the last frame.
+  // Virtual cam feed is CPU-bound (full RGBA readback over IPC). Cap feed size at 720p
+  // even when Decart outputs 1080p — preview stays sharp; calling apps get smoother fps.
+  const COMPANION_FEED_MAX_WIDTH = 1280;
+  const COMPANION_FEED_MAX_HEIGHT = 720;
+  const COMPANION_LIVE_FPS = 30;
+  const COMPANION_LIVE_FPS_HEAVY = 24;
   const COMPANION_IDLE_FPS = 6;
-  const COMPANION_LIVE_FPS_1080 = 20;
 
   const getCompanionVirtualSize = () => {
     const { virtualWidth, virtualHeight } = getOutputQualityConfig(outputQuality);
-    return { width: virtualWidth, height: virtualHeight };
+    if (virtualWidth * virtualHeight <= COMPANION_FEED_MAX_WIDTH * COMPANION_FEED_MAX_HEIGHT) {
+      return { width: virtualWidth, height: virtualHeight };
+    }
+    const scale = Math.min(
+      COMPANION_FEED_MAX_WIDTH / virtualWidth,
+      COMPANION_FEED_MAX_HEIGHT / virtualHeight
+    );
+    return {
+      width: Math.max(2, Math.round((virtualWidth * scale) / 2) * 2),
+      height: Math.max(2, Math.round((virtualHeight * scale) / 2) * 2),
+    };
   };
 
   const getCompanionLiveFps = () => {
     const { width, height } = getCompanionVirtualSize();
-    return width * height >= 1920 * 1080 ? COMPANION_LIVE_FPS_1080 : COMPANION_LIVE_FPS;
+    return width * height >= 1920 * 1080 ? COMPANION_LIVE_FPS_HEAVY : COMPANION_LIVE_FPS;
   };
 
   // Always feed InspireTech Camera: live transform when available, otherwise a blank
@@ -1794,7 +1807,7 @@ export default function App() {
           isRunningRef.current && video && video.readyState >= 2 && video.videoWidth > 0
         );
         if (canDrawLive) {
-          drawVideoFrame(ctx, video, canvas.width, canvas.height, "cover");
+          drawVideoFrame(ctx, video, canvas.width, canvas.height, "cover", { fast: true });
           hasLiveFrame = true;
         } else if (!hasLiveFrame) {
           drawIdleVirtualCamFrame(ctx, canvas.width, canvas.height);
@@ -1853,7 +1866,11 @@ export default function App() {
     const beginCapture = async () => {
       if (window.inspiretechCompanion.configureVirtualCam) {
         try {
-          await window.inspiretechCompanion.configureVirtualCam({ width, height });
+          await window.inspiretechCompanion.configureVirtualCam({
+            width,
+            height,
+            fps: getCompanionLiveFps(),
+          });
         } catch (err) {
           console.warn("[InspireTech] Virtual camera configure failed:", err);
         }
@@ -2381,16 +2398,55 @@ export default function App() {
   };
 
   const startMetricsDemux = () => {
+    if (fpsIntervalRef.current) clearInterval(fpsIntervalRef.current);
+    outputMetricsRef.current = { frameTimes: [] };
     fpsIntervalRef.current = setInterval(() => {
-      if (realtimeClientRef.current) {
-        setFps(Math.floor(Math.random() * (24 - 21 + 1)) + 21);
-        setLatency(`${Math.floor(Math.random() * (140 - 95 + 1)) + 95}ms`);
-      } else {
+      const video = outputVideoRef.current;
+      if (!isRunningRef.current || !video || video.videoWidth <= 0) {
         setFps(0);
-        setLatency("0ms");
+        setLatency("—");
+        return;
+      }
+      const cutoff = performance.now() - 2000;
+      const recent = outputMetricsRef.current.frameTimes.filter((t) => t >= cutoff);
+      outputMetricsRef.current.frameTimes = recent;
+      if (recent.length >= 2) {
+        const span = recent[recent.length - 1] - recent[0];
+        const measuredFps = Math.max(1, Math.round(((recent.length - 1) / span) * 1000));
+        setFps(measuredFps);
+        setLatency(`${Math.round(span / (recent.length - 1))} ms`);
       }
     }, 1000);
   };
+
+  useEffect(() => {
+    if (!isRunning) {
+      outputMetricsRef.current.frameTimes = [];
+      return undefined;
+    }
+    const video = outputVideoRef.current;
+    if (!video?.requestVideoFrameCallback) return undefined;
+    let cancelled = false;
+    let handle = null;
+    const onFrame = (now) => {
+      if (cancelled) return;
+      const times = outputMetricsRef.current.frameTimes;
+      times.push(now);
+      if (times.length > 120) times.shift();
+      handle = video.requestVideoFrameCallback(onFrame);
+    };
+    handle = video.requestVideoFrameCallback(onFrame);
+    return () => {
+      cancelled = true;
+      if (handle != null && video.cancelVideoFrameCallback) {
+        try {
+          video.cancelVideoFrameCallback(handle);
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [isRunning]);
 
   // --- Voice changer pipeline --------------------------------------------
   // Records the mic in short, complete clips (a fresh MediaRecorder each
@@ -4622,11 +4678,15 @@ export default function App() {
       </div>
       <div className="itc-status-chip">
         <span className="itc-status-chip-label">FPS</span>
-        <span className="itc-status-chip-value itc-mono">{fps || "—"}</span>
+        <span className="itc-status-chip-value itc-mono" title="Measured transformed output frame rate">
+          {fps || "—"}
+        </span>
       </div>
       <div className="itc-status-chip">
-        <span className="itc-status-chip-label">Latency</span>
-        <span className="itc-status-chip-value itc-mono">{latency}</span>
+        <span className="itc-status-chip-label">Frame</span>
+        <span className="itc-status-chip-value itc-mono" title="Average time between transformed output frames">
+          {latency}
+        </span>
       </div>
       <div className="itc-status-chip">
         <span className="itc-status-chip-label">Session</span>
@@ -5390,6 +5450,12 @@ export default function App() {
                   </option>
                 ))}
               </select>
+              {companionToolbar && !isRunning && (
+                <p className="itc-studio-hint itc-latency-hint">
+                  Smoothest calls: 480p–720p, select <strong>InspireTech Camera</strong> directly (avoid OBS window capture).
+                  WhatsApp Desktop cannot see this camera — use WhatsApp Web in Chrome instead.
+                </p>
+              )}
             </div>
             <div style={styles.actionRow} className="itc-action-row itc-desktop-action-row">
               <button

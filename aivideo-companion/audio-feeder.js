@@ -4,6 +4,8 @@ const { getAudioFeederCommand, VIRTUAL_MIC_INPUT_HINT } = require("./paths");
 let audioFeeder = null;
 let audioSampleRate = null;
 let stdinBroken = false;
+let writePaused = false;
+let pendingAudio = null;
 
 function attachStdinGuards(child) {
   if (!child?.stdin) return;
@@ -72,17 +74,33 @@ function startAudioFeeder(sampleRate) {
   return true;
 }
 
+function flushPendingAudio() {
+  writePaused = false;
+  if (!pendingAudio) return;
+  const next = pendingAudio;
+  pendingAudio = null;
+  sendAudioToFeeder(next);
+}
+
 function sendAudioToFeeder(buffer) {
   if (!audioFeeder || audioFeeder.killed || stdinBroken) return;
   if (!audioFeeder.stdin || audioFeeder.stdin.destroyed) {
     stdinBroken = true;
     return;
   }
+  if (writePaused) {
+    pendingAudio = buffer;
+    return;
+  }
   try {
     const header = Buffer.alloc(4);
     header.writeUInt32BE(buffer.length, 0);
-    audioFeeder.stdin.write(header);
-    audioFeeder.stdin.write(buffer);
+    const okHeader = audioFeeder.stdin.write(header);
+    const okBody = audioFeeder.stdin.write(buffer);
+    if (!okHeader || !okBody) {
+      writePaused = true;
+      audioFeeder.stdin.once("drain", flushPendingAudio);
+    }
   } catch (err) {
     stdinBroken = true;
     console.warn("[audio-feeder] sendAudio failed:", err?.message || err);
@@ -107,6 +125,8 @@ function stopAudioFeeder() {
     audioSampleRate = null;
   }
   stdinBroken = false;
+  writePaused = false;
+  pendingAudio = null;
 }
 
 module.exports = {

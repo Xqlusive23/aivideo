@@ -3,7 +3,7 @@ export const OUTPUT_QUALITY_OPTIONS = [
   {
     id: "1080p",
     label: "Full HD",
-    subtitle: "1080p · maximum clarity",
+    subtitle: "1080p · max clarity · higher latency",
     resolution: "1080p",
     virtualWidth: 1920,
     virtualHeight: 1080,
@@ -11,7 +11,7 @@ export const OUTPUT_QUALITY_OPTIONS = [
   {
     id: "720p",
     label: "HD",
-    subtitle: "720p · balanced quality",
+    subtitle: "720p · recommended for live calls",
     resolution: "720p",
     virtualWidth: 1280,
     virtualHeight: 720,
@@ -19,7 +19,7 @@ export const OUTPUT_QUALITY_OPTIONS = [
   {
     id: "480p",
     label: "Balanced",
-    subtitle: "480p · smoother on slower networks",
+    subtitle: "480p · smoother on slower PCs",
     resolution: "480p",
     virtualWidth: 854,
     virtualHeight: 480,

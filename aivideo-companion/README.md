@@ -150,7 +150,7 @@ installer with an Authenticode certificate.
 
 ## Known limits
 
-- Video to virtual camera (~20 fps via IPC)
+- Video to virtual camera (up to **30 fps** at 720p via IPC; desktop app **0.3.27+**)
 - Audio ~20ms frames — slight latency on voice-changed output (ElevenLabs chunk mode adds its own delay on top)
 - VB-CABLE must be placed manually before building (licensing)
 - Driver install requires UAC approval on first run
