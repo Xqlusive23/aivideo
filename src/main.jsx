@@ -14,6 +14,10 @@ import SitePricing from "./site/SitePricing.jsx";
 import SiteAccess from "./site/SiteAccess.jsx";
 import SiteDownload from "./site/SiteDownload.jsx";
 
+if (typeof window !== "undefined" && window.inspiretechCompanion?.isDesktop) {
+  document.documentElement.classList.add("itc-desktop-app");
+}
+
 function isCompanionApp() {
   return typeof window !== "undefined" && Boolean(window.inspiretechCompanion?.isDesktop);
 }
