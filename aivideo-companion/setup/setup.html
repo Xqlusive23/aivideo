@@ -7,29 +7,78 @@
     <style>
       :root {
         color-scheme: dark;
-        font-family: "Segoe UI", system-ui, sans-serif;
-        background: #0f1117;
-        color: #e8eaed;
+        font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+        --bg: #07080b;
+        --surface: #111420;
+        --surface-2: #0c0e15;
+        --border: rgba(255, 255, 255, 0.1);
+        --border-strong: rgba(255, 255, 255, 0.18);
+        --text: #f4f5ef;
+        --muted: #a4aab7;
+        --dim: #717885;
+        --accent: #c8f751;
+        --mint: #7cf5c8;
+        --ember: #ff7a59;
+        --amber: #ffb057;
+        --grad: linear-gradient(120deg, #d4ff5c 0%, #c8f751 40%, #7cf5c8 100%);
+      }
+      * {
+        box-sizing: border-box;
       }
       body {
         margin: 0;
-        padding: 24px;
+        padding: 18px 20px;
+        background: var(--bg);
+        color: var(--text);
+        font-size: 13px;
+        line-height: 1.45;
+        overflow-y: auto;
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        margin-bottom: 14px;
+      }
+      .brand img {
+        width: 30px;
+        height: 30px;
+        object-fit: contain;
+      }
+      .brand span {
+        font-weight: 800;
+        letter-spacing: 0.09em;
+        font-size: 0.78rem;
+      }
+      .brand .tag {
+        font-family: "JetBrains Mono", ui-monospace, Consolas, monospace;
+        font-size: 9px;
+        font-weight: 600;
+        letter-spacing: 0.14em;
+        text-transform: uppercase;
+        color: var(--accent);
+        border: 1px solid rgba(200, 247, 81, 0.32);
+        background: rgba(200, 247, 81, 0.12);
+        border-radius: 999px;
+        padding: 3px 8px;
       }
       h1 {
-        margin: 0 0 8px;
-        font-size: 1.5rem;
+        margin: 0 0 6px;
+        font-size: 1.1rem;
+        font-weight: 800;
+        letter-spacing: -0.02em;
       }
       p {
-        margin: 0 0 16px;
-        color: #b0b8c4;
-        line-height: 1.5;
+        margin: 0 0 12px;
+        color: var(--muted);
+        line-height: 1.45;
       }
       .card {
-        background: #171b24;
-        border: 1px solid #2a3140;
+        background: var(--surface);
+        border: 1px solid var(--border);
         border-radius: 12px;
-        padding: 16px;
-        margin-bottom: 12px;
+        padding: 11px 14px;
+        margin-bottom: 9px;
       }
       .row {
         display: flex;
@@ -39,75 +88,102 @@
       }
       .title {
         font-weight: 600;
+        font-size: 0.82rem;
+      }
+      .sub {
+        color: var(--dim);
+        font-size: 0.72rem;
+        margin-top: 3px;
       }
       .status {
-        font-size: 0.85rem;
-        padding: 4px 10px;
+        font-size: 0.68rem;
+        font-weight: 600;
+        padding: 3px 9px;
         border-radius: 999px;
         white-space: nowrap;
+        flex-shrink: 0;
       }
       .ok {
-        background: #163a2a;
-        color: #7dffb2;
+        background: rgba(124, 245, 200, 0.12);
+        color: var(--mint);
+        border: 1px solid rgba(124, 245, 200, 0.3);
       }
       .missing {
-        background: #3a2416;
-        color: #ffb07d;
+        background: rgba(255, 122, 89, 0.12);
+        color: var(--ember);
+        border: 1px solid rgba(255, 122, 89, 0.3);
       }
       .warn {
-        background: #3a3016;
-        color: #ffd27d;
+        background: rgba(255, 176, 87, 0.12);
+        color: var(--amber);
+        border: 1px solid rgba(255, 176, 87, 0.3);
       }
       .actions {
         display: flex;
-        gap: 10px;
-        margin-top: 20px;
+        gap: 8px;
+        margin-top: 14px;
       }
       button {
         border: none;
-        border-radius: 10px;
-        padding: 12px 16px;
-        font-size: 0.95rem;
+        border-radius: 999px;
+        padding: 10px 14px;
+        font-family: inherit;
+        font-size: 0.78rem;
+        font-weight: 700;
         cursor: pointer;
+        white-space: nowrap;
+        transition: transform 0.16s ease, opacity 0.16s ease;
+      }
+      button:hover:not(:disabled) {
+        transform: translateY(-1px);
       }
       button.primary {
-        background: #4f7cff;
-        color: white;
+        background: var(--grad);
+        color: #0a0b0e;
         flex: 1;
+        box-shadow: 0 10px 26px -12px rgba(200, 247, 81, 0.7);
       }
       button.secondary {
-        background: #2a3140;
-        color: #e8eaed;
+        background: rgba(255, 255, 255, 0.04);
+        border: 1px solid var(--border-strong);
+        color: var(--text);
       }
       button:disabled {
-        opacity: 0.5;
+        opacity: 0.45;
         cursor: not-allowed;
       }
       .log {
-        margin-top: 16px;
-        min-height: 72px;
-        font-size: 0.85rem;
-        color: #98a2b3;
+        margin-top: 12px;
+        min-height: 34px;
+        font-size: 0.72rem;
+        line-height: 1.4;
+        color: var(--dim);
         white-space: pre-wrap;
+        word-break: break-word;
       }
       a {
-        color: #8fb4ff;
+        color: var(--accent);
       }
-      .brand {
-        display: flex;
-        align-items: center;
-        gap: 12px;
-        margin-bottom: 16px;
+      .note {
+        font-size: 0.72rem;
+        color: var(--dim);
+        line-height: 1.4;
+        margin: 0 0 8px;
       }
-      .brand img {
-        width: 48px;
-        height: 48px;
-        object-fit: contain;
+      .skip {
+        display: none;
+        align-items: flex-start;
+        gap: 8px;
+        margin: 8px 0 0;
+        cursor: pointer;
+        color: var(--muted);
+        font-size: 0.72rem;
+        line-height: 1.4;
       }
-      .brand span {
-        font-weight: 700;
-        letter-spacing: 0.06em;
-        font-size: 1rem;
+      .skip input {
+        margin: 2px 0 0;
+        accent-color: var(--accent);
+        flex-shrink: 0;
       }
     </style>
   </head>
@@ -115,21 +191,16 @@
     <div class="brand">
       <img src="../build/icon.png" alt="INSPIRE_TECH" />
       <span>INSPIRE_TECH</span>
+      <span class="tag">Setup</span>
     </div>
     <h1>Welcome to InspireTech</h1>
-    <p>
-      Before your first call, we install two Windows drivers so Zoom, Discord, and
-      Teams can use your transformed video and audio directly — no OBS or third-party
-      capture tools.
-    </p>
+    <p>One-time driver setup so calling apps can use your transformed video and audio.</p>
 
     <div class="card">
       <div class="row">
         <div>
           <div class="title">InspireTech Camera</div>
-          <div style="color: #98a2b3; font-size: 0.9rem; margin-top: 4px">
-            Virtual webcam for your transformed video
-          </div>
+          <div class="sub">Virtual webcam for transformed video</div>
         </div>
         <span id="camera-status" class="status missing">Checking…</span>
       </div>
@@ -139,32 +210,33 @@
       <div class="row">
         <div>
           <div class="title">InspireTech Audio (VB-CABLE)</div>
-          <div style="color: #98a2b3; font-size: 0.9rem; margin-top: 4px">
-            Virtual microphone cable for calling apps
-          </div>
+          <div class="sub">Virtual microphone for calling apps</div>
         </div>
         <span id="audio-status" class="status missing">Checking…</span>
       </div>
     </div>
 
-    <p id="bundle-note" style="display: none">
-      VB-CABLE driver package is not bundled in this build (the installer needs the full
-      extracted ZIP, not just the setup .exe).
-      <a href="#" id="vb-link">Download VB-CABLE</a>, extract all files, then rebuild the
-      desktop app — or skip VB-CABLE and use your physical microphone.
+    <p id="bundle-note" class="note" style="display: none">
+      VB-CABLE isn&apos;t bundled in this build. <a href="#" id="vb-link">Download it</a>, or skip
+      and use your microphone.
     </p>
 
-    <label id="skip-audio-wrap" style="display: none; align-items: flex-start; gap: 10px; margin: 12px 0 0; cursor: pointer;">
-      <input id="skip-audio" type="checkbox" checked style="margin-top: 4px" />
-      <span style="color: #b0b8c4; font-size: 0.9rem; line-height: 1.45">
-        Skip VB-CABLE — use my physical microphone in calling apps instead.
-        You can install VB-CABLE later from the studio if you want voice routing.
-      </span>
+    <label id="skip-audio-wrap" class="skip">
+      <input id="skip-audio" type="checkbox" checked />
+      <span>Skip VB-CABLE — use my physical microphone.</span>
     </label>
 
     <div class="actions">
-      <button id="install-camera" class="primary">Install camera only</button>
-      <button id="install-all" class="secondary">Install camera + VB-CABLE</button>
+      <button id="install-camera" class="primary" title="Install the virtual camera driver only">
+        Camera only
+      </button>
+      <button
+        id="install-all"
+        class="secondary"
+        title="Install the virtual camera and VB-CABLE virtual microphone"
+      >
+        Camera + audio
+      </button>
       <button id="continue" class="secondary" disabled>Continue</button>
     </div>
 
@@ -223,10 +295,10 @@
       installCameraBtn.addEventListener("click", async () => {
         installCameraBtn.disabled = true;
         installAllBtn.disabled = true;
-        log("Installing InspireTech Camera only. Approve the Windows UAC prompt…");
+        log("Installing camera… approve the UAC prompt.");
         try {
           await window.inspiretechSetup.installAll({ skipAudio: true, forceReinstall: true });
-          log("Camera driver installed. In your calling app, select InspireTech Camera as the webcam.");
+          log("Camera installed. Pick InspireTech Camera in your call app.");
           await refresh();
         } catch (error) {
           log(String(error.message || error));
@@ -238,10 +310,10 @@
       installAllBtn.addEventListener("click", async () => {
         installCameraBtn.disabled = true;
         installAllBtn.disabled = true;
-        log("Installing InspireTech Camera and VB-CABLE. Approve UAC prompt(s). Complete the VB-CABLE wizard if it opens, then reboot if prompted.");
+        log("Installing camera + VB-CABLE… approve UAC, finish the wizard if it opens.");
         try {
           await window.inspiretechSetup.installAll({ skipAudio: false, forceReinstall: true });
-          log("Drivers installed. Camera → InspireTech Camera. Microphone → CABLE Output (VB-Audio Virtual Cable).");
+          log("Drivers installed. Camera: InspireTech Camera · Mic: CABLE Output.");
           await refresh();
         } catch (error) {
           log(String(error.message || error));

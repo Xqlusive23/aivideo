@@ -8,16 +8,21 @@ import App from "./App.jsx";
 import CheckoutPage from "./CheckoutPage.jsx";
 import LegalPage from "./LegalPage.jsx";
 import LiveChatInit from "./LiveChatInit.jsx";
+import SiteLayout from "./site/SiteLayout.jsx";
+import SiteFeatures from "./site/SiteFeatures.jsx";
+import SitePricing from "./site/SitePricing.jsx";
+import SiteAccess from "./site/SiteAccess.jsx";
+import SiteDownload from "./site/SiteDownload.jsx";
 
 function isCompanionApp() {
   return typeof window !== "undefined" && Boolean(window.inspiretechCompanion?.isDesktop);
 }
 
-function LandingRoute() {
+function SiteGuard() {
   if (isCompanionApp()) {
     return <Navigate to="/app" replace />;
   }
-  return <LandingPage />;
+  return <SiteLayout />;
 }
 
 function DefaultRedirect() {
@@ -29,7 +34,13 @@ createRoot(document.getElementById("root")).render(
     <HashRouter>
       <LiveChatInit />
       <Routes>
-        <Route path="/" element={<LandingRoute />} />
+        <Route element={<SiteGuard />}>
+          <Route path="/" element={<LandingPage />} />
+          <Route path="/features" element={<SiteFeatures />} />
+          <Route path="/pricing" element={<SitePricing />} />
+          <Route path="/access" element={<SiteAccess />} />
+          <Route path="/download" element={<SiteDownload />} />
+        </Route>
         <Route path="/app" element={<App />} />
         <Route path="/pay" element={<CheckoutPage />} />
         <Route path="/checkout" element={<CheckoutPage />} />

@@ -637,6 +637,7 @@ function createSetupWindow() {
     minimizable: true,
     autoHideMenuBar: true,
     title: "InspireTech Setup",
+    backgroundColor: "#07080b",
     icon: fs.existsSync(iconPath) ? iconPath : undefined,
     webPreferences: {
       preload: path.join(__dirname, "setup", "setup-preload.js"),

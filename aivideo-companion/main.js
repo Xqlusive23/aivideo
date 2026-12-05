@@ -47,6 +47,7 @@ function createMainWindow() {
     width: 1400,
     height: 900,
     title: "InspireTech",
+    backgroundColor: "#07080b",
     icon: getWindowIcon(),
     autoHideMenuBar: true,
     webPreferences: {
