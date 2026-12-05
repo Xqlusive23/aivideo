@@ -1,7 +1,7 @@
 // server.js — the real credit ledger.
 //
-// Why this exists: Decart's own dashboard shows a real credit balance, but
-// doesn't expose it via API. This backend becomes YOUR OWN source of truth:
+// Why this exists: the upstream renderer has no credit API. This backend
+// becomes YOUR OWN source of truth:
 // you sell credits to your user via Stripe, track balance in a real database,
 // and meter usage server-side (never trust a browser timer with money).
 //

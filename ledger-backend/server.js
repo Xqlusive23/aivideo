@@ -22,9 +22,17 @@ import path from "path";
 import { fileURLToPath } from "url";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "crypto";
-import { createDecartClient } from "@decartai/sdk";
+import { WebSocket, WebSocketServer } from "ws";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+// Load .env even when started as `node server.js` (not just `npm start`).
+// Existing process env vars (e.g. Railway) take precedence.
+try {
+  process.loadEnvFile(path.join(__dirname, ".env"));
+} catch {
+  // No .env file — rely on environment variables.
+}
 
 const PORT = process.env.PORT || 3002;
 const FRONTEND_URL = process.env.FRONTEND_URL || "http://localhost:5173";
@@ -60,68 +68,31 @@ const FLUTTERWAVE_WEBHOOK_HASH = (process.env.FLUTTERWAVE_WEBHOOK_HASH || "").tr
 const CHECKOUT_CURRENCY = String(process.env.FLUTTERWAVE_CURRENCY || "NGN").trim().toUpperCase();
 const NAIRA_PER_DOLLAR = Number(process.env.NAIRA_PER_USD || 1600);
 const ADMIN_SECRET = process.env.ADMIN_SECRET || "";
-const DECART_API_KEY = (process.env.DECART_API_KEY || "").trim();
 
-if (!DECART_API_KEY) {
-  console.warn("\n⚠️  DECART_API_KEY is not set — live transformation tokens cannot be minted until you add it to .env\n");
-}
+// --- Vidu S2-Editing (real-time video editing via AliRTC) -------------------
+// The Vidu API key must stay on the server. The browser only ever receives
+// the per-session AliRTC join credentials and talks to us through a WebSocket
+// control proxy. Region is set with VIDU_HOST (api.vidu.cn or api.vidu.com).
+const VIDU_API_KEY = (process.env.VIDU_API_KEY || "").trim().replace(/^Token\s+/i, "");
+const VIDU_HOST = (process.env.VIDU_HOST || "api.vidu.cn")
+  .trim()
+  .replace(/^https?:\/\//i, "")
+  .replace(/\/+$/, "");
+const VIDU_HTTP_ORIGIN = `https://${VIDU_HOST}`;
+const VIDU_WS_ORIGIN = `wss://${VIDU_HOST}`;
+const VIDU_EDITING_TYPES = new Set([
+  "style_transfer",
+  "virtual_tryon",
+  "subject_replacement",
+  "background_replacement",
+]);
+const VIDU_MAX_SIGNAL_BYTES = 6 * 1024 * 1024; // 4 MB image -> ~5.4 MB base64
+const VIDU_INIT_TIMEOUT_MS = 120000;
 
-function normalizeDecartOrigin(origin) {
-  const raw = String(origin || "").trim();
-  if (!raw) return null;
-  try {
-    const url = new URL(raw);
-    if (url.username || url.password) return null;
-    const host = url.hostname.toLowerCase();
-    const isDefaultPort =
-      (url.protocol === "https:" && (url.port === "" || url.port === "443")) ||
-      (url.protocol === "http:" && (url.port === "" || url.port === "80"));
-    if (isDefaultPort) return `${url.protocol}//${host}`;
-    return `${url.protocol}//${host}:${url.port}`;
-  } catch {
-    return null;
-  }
-}
-
-function decartAllowedOrigins() {
-  return [
-    ...new Set(
-      [
-        "https://www.inspirestream.xyz",
-        "https://inspirestream.xyz",
-        FRONTEND_URL,
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-      ]
-        .map(normalizeDecartOrigin)
-        .filter(Boolean)
-    ),
-  ];
-}
-
-function decartMintErrorResponse(err) {
-  const message = String(err?.message || err || "");
-  const statusMatch = message.match(/Failed to create token: (\d+)/);
-  const status = statusMatch ? Number(statusMatch[1]) : 500;
-  console.error("Decart token mint failed:", message);
-
-  if (status === 401 || status === 403) {
-    return {
-      status: 503,
-      error:
-        "Decart API key is invalid or expired. Generate a new key at decart.ai and set DECART_API_KEY in ledger-backend/.env (then restart the backend).",
-    };
-  }
-  if (status === 402 || /insufficient|balance|credit/i.test(message)) {
-    return { status: 503, error: "Decart provider account is out of credits." };
-  }
-  if (status === 400) {
-    return {
-      status: 500,
-      error: "Decart rejected token options. Check FRONTEND_URL and allowedOrigins on the server.",
-    };
-  }
-  return { status: 500, error: "Could not create Decart session token." };
+if (!VIDU_API_KEY) {
+  console.warn(
+    "\n[WARN] VIDU_API_KEY is not set. The Vidu real-time editing engine is disabled until you add it to ledger-backend/.env (get a vda_... key from platform.vidu.cn / platform.vidu.com), then restart the backend.\n"
+  );
 }
 
 // --- Voice changer (ElevenLabs Speech-to-Speech / Voice Changer API) --------
@@ -388,7 +359,7 @@ function creditsOwedForTotalElapsed(totalElapsedSeconds) {
   return Math.round(Math.max(0, totalElapsedSeconds) * effectiveCreditsPerSecond());
 }
 
-// Bill only wall-clock time since the last heartbeat. Decart generation seconds are
+// Bill only wall-clock time since the last heartbeat. Renderer generation seconds are
 // tracked for client sync guards — using max(wall, decartDelta) overbilled when Decart's
 // tick counter runs faster than real time (users saw ~10 credits/s instead of ~3).
 const HEARTBEAT_MAX_CATCHUP_SECONDS = 10;
@@ -652,6 +623,11 @@ app.post("/api/webhooks/flutterwave", express.raw({ type: "application/json" }),
     res.status(500).json({ error: "Webhook processing failed" });
   }
 });
+
+// Vidu request bodies can carry base64 reference images (multi-MB), so give
+// /api/vidu a larger JSON limit. Registered before the global parser so it
+// handles the body first; the global parser then sees it already parsed.
+app.use("/api/vidu", express.json({ limit: "30mb" }));
 
 app.use(express.json());
 
@@ -1172,7 +1148,7 @@ app.post("/api/voice/convert", requireToken, requireVoiceChangerAccess, upload.s
 
 // Mints a short-lived ticket for the browser to connect DIRECTLY to
 // voice-rt-server's WebSocket (see /voice-rt-server). Same credit check as
-// starting a Decart session, since using the real-time voice server is just
+// starting a renderer session, since using the real-time voice server is just
 // as much "real usage" as the video transformation is.
 app.post("/api/voice/rtc-ticket", requireToken, requireVoiceChangerAccess, (req, res) => {
   if (!RTC_TICKET_SECRET) return res.status(500).json({ error: "Real-time voice server is not configured" });
@@ -1564,69 +1540,338 @@ app.post("/api/sessions/:id/end", requireToken, (req, res) => {
   res.json({ credits: result.credits });
 });
 
-// --- Decart realtime (short-lived client tokens) -----------------------------
-let decartAdminClient = null;
+// --- Vidu S2-Editing: session creation + control WebSocket proxy ------------
+const viduSessions = new Map();
+const viduWss = new WebSocketServer({ noServer: true, maxPayload: VIDU_MAX_SIGNAL_BYTES });
 
-function getDecartAdminClient() {
-  if (!DECART_API_KEY) return null;
-  if (!decartAdminClient) {
-    decartAdminClient = createDecartClient({ apiKey: DECART_API_KEY });
+function viduAuthorization() {
+  if (!VIDU_API_KEY) {
+    throw Object.assign(new Error("Vidu is not configured on this server."), { statusCode: 503 });
   }
-  return decartAdminClient;
+  return `Token ${VIDU_API_KEY}`;
 }
 
-app.post("/api/decart/realtime-token", requireToken, async (req, res) => {
-  const decartClient = getDecartAdminClient();
-  if (!decartClient) {
-    return res.status(503).json({ error: "Decart is not configured on this server." });
-  }
+function isValidViduImage(value) {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  return (
+    /^https?:\/\/\S+$/i.test(trimmed) ||
+    /^data:image\/[\w.+-]+;base64,[A-Za-z0-9+/=\s]+$/.test(trimmed) ||
+    /^ssupload:\?id=\S+/.test(trimmed)
+  );
+}
 
+async function viduFetch(route, options = {}) {
+  const response = await fetch(`${VIDU_HTTP_ORIGIN}${route}`, {
+    ...options,
+    signal: AbortSignal.timeout(60000),
+    headers: {
+      Authorization: viduAuthorization(),
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+  });
+  const text = await response.text();
+  let data = null;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    data = null;
+  }
+  if (!response.ok) {
+    const message =
+      data?.error?.message || data?.message || data?.reason || `Vidu API returned HTTP ${response.status}.`;
+    console.error("Vidu API error:", response.status, message);
+    throw Object.assign(new Error(message), { statusCode: response.status });
+  }
+  if (!data) {
+    throw Object.assign(new Error("Vidu API returned invalid JSON."), { statusCode: 502 });
+  }
+  return data;
+}
+
+app.get("/api/vidu/config", requireToken, (_req, res) => {
+  res.json({
+    has_api_key: Boolean(VIDU_API_KEY),
+    host: VIDU_HOST,
+    editing_types: [...VIDU_EDITING_TYPES],
+  });
+});
+
+app.post("/api/vidu/editing/lives", requireToken, async (req, res) => {
+  if (!VIDU_API_KEY) {
+    return res.status(503).json({ error: "Vidu is not configured on this server." });
+  }
   const credits = getBalance(req.token);
   if (credits <= 0) {
     return res.status(402).json({ error: "Out of credits", credits });
   }
 
-  const modelId = String(req.body?.modelId || "lucy-2.5").trim();
-  const isTrial = userIsTrial(req.token);
-  const maxSeconds = maxLiveSecondsForCredits(credits);
-  const maxSessionDuration = isTrial
-    ? TRIAL_MAX_SESSION_SECONDS
-    : Math.max(60, Math.min(maxSeconds, 7200));
-  const expiresIn = isTrial
-    ? Math.max(90, TRIAL_MAX_SESSION_SECONDS + 30)
-    : Math.min(600, Math.max(300, maxSessionDuration + 60));
-
-  const tokenOptions = {
-    expiresIn,
-    allowedModels: [modelId],
-    constraints: {
-      realtime: { maxSessionDuration: Math.max(10, maxSessionDuration) },
-    },
-    metadata: { inspiretechToken: req.token.slice(0, 8) },
-  };
-
-  const allowedOrigins = decartAllowedOrigins();
-  if (allowedOrigins.length > 0) {
-    tokenOptions.allowedOrigins = allowedOrigins;
+  const imageUrl = typeof req.body?.image_url === "string" ? req.body.image_url.trim() : "";
+  const editingType = String(req.body?.editing_type || "style_transfer").trim();
+  if (!isValidViduImage(imageUrl)) {
+    return res.status(400).json({ error: "Provide an image URL or base64 image data URI." });
+  }
+  if (!VIDU_EDITING_TYPES.has(editingType)) {
+    return res
+      .status(400)
+      .json({ error: `editing_type must be one of: ${[...VIDU_EDITING_TYPES].join(", ")}.` });
   }
 
   try {
-    const token = await decartClient.tokens.create(tokenOptions);
+    const data = await viduFetch("/live/s_editing/realtime", {
+      method: "POST",
+      body: JSON.stringify({ image_url: imageUrl, editing_type: editingType }),
+    });
+    const liveId = data?.live?.id;
+    if (typeof liveId !== "string" || !liveId || !data?.rtc?.token || !data?.render_uid) {
+      return res
+        .status(502)
+        .json({ error: "Vidu response is missing live.id, RTC credentials, or render_uid." });
+    }
+    const duration = Number(data.live?.live_duration);
+    const session = {
+      id: liveId,
+      renderUid: data.render_uid,
+      clientSecret: data.client_secret || null,
+      token: req.token,
+      proxy: null,
+      timer: null,
+    };
+    session.timer = setTimeout(
+      () => {
+        try {
+          session.proxy?.shutdown(true, true);
+        } catch {
+          /* ignore */
+        }
+        viduSessions.delete(liveId);
+      },
+      ((duration > 0 ? duration : 7200) + 120) * 1000
+    );
+    session.timer.unref?.();
+    viduSessions.set(liveId, session);
+
     res.json({
-      apiKey: token.apiKey,
-      expiresAt: token.expiresAt,
-      maxSessionDuration,
-      isTrial,
-      credits,
-      ...billingPayload(),
+      live: data.live,
+      rtc: data.rtc,
+      render_uid: data.render_uid,
+      host: VIDU_HOST,
     });
   } catch (err) {
-    const { status, error } = decartMintErrorResponse(err);
-    res.status(status).json({ error });
+    res
+      .status(err.statusCode || 500)
+      .json({ error: err.message || "Could not create the Vidu session." });
   }
 });
 
-app.listen(PORT, () => {
+class ViduControlProxy {
+  constructor(client, session) {
+    this.client = client;
+    this.session = session;
+    this.connId = randomUUID();
+    this.seqId = 0;
+    this.ready = false;
+    this.closed = false;
+    this.hangupSent = false;
+  }
+
+  start() {
+    const query = new URLSearchParams({ live_id: this.session.id, conn_id: this.connId });
+    if (this.session.clientSecret) query.set("client_secret", this.session.clientSecret);
+    this.remote = new WebSocket(`${VIDU_WS_ORIGIN}/live/ws/live/connect?${query}`, {
+      headers: { Authorization: viduAuthorization() },
+      handshakeTimeout: 15000,
+      maxPayload: VIDU_MAX_SIGNAL_BYTES,
+    });
+    this.client.on("message", (data) => this.handleClientMessage(data));
+    this.client.on("close", () => this.shutdown());
+    this.client.on("error", () => this.shutdown());
+    this.initTimer = setTimeout(
+      () => this.fail("Vidu initialization timed out. Create a new session."),
+      VIDU_INIT_TIMEOUT_MS
+    );
+    this.remote.on("open", () => {
+      if (this.closed) return;
+      this.sendClient({ event: "remote_open" });
+      this.sendSignal(1, { conn_init: { version: 1 } });
+    });
+    this.remote.on("message", (data) => {
+      if (this.closed) return;
+      const message = safeViduJson(data.toString());
+      if (!message) return;
+      this.sendClient({ event: "vidu_message", message });
+      const ack = message.payload?.conn_init_ack;
+      if (message.type === 2 && ack) {
+        if (ack.success === true) {
+          clearTimeout(this.initTimer);
+          this.ready = true;
+          this.sendClient({
+            event: "on_live",
+            live_id: this.session.id,
+            render_uid: this.session.renderUid,
+          });
+        } else if (ack.error_code === "NOT_READY") {
+          this.sendClient({ event: "not_ready" });
+        } else {
+          this.fail(ack.error_msg || ack.error_code || "Vidu initialization failed.");
+        }
+      }
+      if (message.type === 14) {
+        this.sendClient({
+          event: "switch_error",
+          ack: message.payload?.switch_prompt_ack || null,
+        });
+      }
+      if (message.type === 6) {
+        this.sendClient({
+          event: "server_hangup",
+          reason: message.payload?.hangup?.hangup_reason || "unknown",
+        });
+        this.shutdown(true, false);
+      }
+    });
+    this.remote.on("error", () =>
+      this.fail("Vidu WebSocket connection failed. Check the API key, region, and connection.")
+    );
+    this.remote.on("close", (code) => {
+      if (!this.closed) {
+        this.sendClient({ event: "remote_closed", code });
+        this.shutdown(true, false);
+      }
+    });
+  }
+
+  handleClientMessage(data) {
+    if (this.closed) return;
+    try {
+      const message = safeViduJson(data.toString());
+      if (message?.action === "hangup") {
+        this.shutdown(true, true);
+        return;
+      }
+      if (!this.ready) {
+        throw Object.assign(new Error("Wait for the session to become ready."), { statusCode: 409 });
+      }
+      if (message?.action === "switch_prompt") {
+        const prompt = {};
+        if (message.image_url) {
+          if (!isValidViduImage(message.image_url)) {
+            throw Object.assign(new Error("Provide a valid reference image."), { statusCode: 400 });
+          }
+          prompt.prompts = [{ type: "image", content: message.image_url }];
+        }
+        if (message.editing_type !== undefined) {
+          const type = String(message.editing_type);
+          if (!VIDU_EDITING_TYPES.has(type)) {
+            throw Object.assign(new Error("Invalid editing_type."), { statusCode: 400 });
+          }
+          prompt.editing_type = type;
+        }
+        if (!Object.keys(prompt).length) {
+          throw Object.assign(new Error("Provide a new image or editing type."), {
+            statusCode: 400,
+          });
+        }
+        this.sendSignal(13, { switch_prompt: prompt });
+        this.sendClient({ event: "switch_prompt_sent" });
+        return;
+      }
+      throw Object.assign(new Error("Unsupported action."), { statusCode: 400 });
+    } catch (error) {
+      this.sendClient({ event: "action_error", message: error.message });
+    }
+  }
+
+  sendSignal(type, payload) {
+    if (this.remote?.readyState === WebSocket.OPEN) {
+      this.remote.send(
+        JSON.stringify({
+          type,
+          live_id: this.session.id,
+          conn_id: this.connId,
+          seq_id: ++this.seqId,
+          payload,
+        })
+      );
+    }
+  }
+
+  sendClient(message) {
+    if (this.client.readyState === WebSocket.OPEN) this.client.send(JSON.stringify(message));
+  }
+
+  fail(message) {
+    if (this.closed) return;
+    this.sendClient({ event: "fatal", message });
+    this.shutdown(true, true);
+  }
+
+  shutdown(closeClient = false, hangup = true) {
+    if (this.closed) return;
+    if (hangup && !this.hangupSent) {
+      this.sendSignal(5, { hangup: { hangup_reason: "user_end" } });
+      this.hangupSent = true;
+    }
+    this.closed = true;
+    clearTimeout(this.initTimer);
+    if (this.remote?.readyState < WebSocket.CLOSING) {
+      try {
+        this.remote.close(1000, "session ended");
+      } catch {
+        /* ignore */
+      }
+    }
+    if (closeClient && this.client.readyState < WebSocket.CLOSING) {
+      try {
+        this.client.close(1000, "session ended");
+      } catch {
+        /* ignore */
+      }
+    }
+    clearTimeout(this.session.timer);
+    viduSessions.delete(this.session.id);
+  }
+}
+
+function safeViduJson(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+function handleViduUpgrade(request, socket, head) {
+  let url;
+  try {
+    url = new URL(request.url, "http://localhost");
+  } catch {
+    socket.destroy();
+    return;
+  }
+  if (url.pathname !== "/api/vidu/ws/live") {
+    socket.destroy();
+    return;
+  }
+  // Browsers cannot set headers on WebSocket, so the access token travels as a
+  // query param. The privileged Vidu key + client_secret stay server-side.
+  const liveId = url.searchParams.get("live_id") || "";
+  const token = normalizeAccessToken(url.searchParams.get("token"));
+  const session = viduSessions.get(liveId);
+  const user = token ? getUser(token) : null;
+  if (!session || !user || Number(user.revoked) === 1 || session.token !== token || session.proxy) {
+    socket.end("HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n");
+    return;
+  }
+  viduWss.handleUpgrade(request, socket, head, (client) => {
+    const proxy = new ViduControlProxy(client, session);
+    session.proxy = proxy;
+    proxy.start();
+  });
+}
+
+const httpServer = app.listen(PORT, () => {
   console.log(`Credit ledger backend listening on http://localhost:${PORT}`);
   console.log(`Admin page: http://localhost:${PORT}/admin.html`);
   console.log(
@@ -1638,4 +1883,11 @@ app.listen(PORT, () => {
         ? " (card / USSD / bank transfer)"
         : " — set FLUTTERWAVE_CURRENCY=NGN for Nigerian bank transfer")
   );
+  console.log(
+    VIDU_API_KEY
+      ? `Vidu editing engine: enabled (${VIDU_HOST})`
+      : `Vidu editing engine: disabled (set VIDU_API_KEY + VIDU_HOST)`
+  );
 });
+
+httpServer.on("upgrade", handleViduUpgrade);

@@ -5,16 +5,16 @@ export const NAIRA_PER_USD = 1600;
 export const NAIRA_PER_CREDIT = (14 * NAIRA_PER_USD) / 1000;
 export const DISPLAY_NAIRA_PER_USD = Number(import.meta.env?.VITE_NAIRA_PER_USD) || NAIRA_PER_USD;
 export const BASE_CREDITS_PER_SECOND = 2;
-// Approximate Decart API cost — ledger bills above this so your balance is never drained first.
+// Approximate upstream API cost baseline — ledger bills above this so your balance is never drained first.
 export const DECART_CREDITS_PER_SECOND = BASE_CREDITS_PER_SECOND;
 // Credit-pack tiles: 500 credits ≈ 4 min live, 1000 ≈ 8 min, etc. (marketing only).
 export const DISPLAY_LIVE_MINUTES_PER_500_CREDITS = 4;
-// Backend anchor: 500 credits = 3 min live (180 s); ~39% margin vs Decart at 2/sec.
+// Backend anchor: 500 credits = 3 min live (180 s).
 export const LIVE_SECONDS_PER_500_CREDITS = 180;
 export const DISPLAY_LIVE_CREDITS_PER_SECOND = 500 / (DISPLAY_LIVE_MINUTES_PER_500_CREDITS * 60);
 export const EFFECTIVE_CREDITS_PER_SECOND = 500 / LIVE_SECONDS_PER_500_CREDITS;
 export const BILLING_MULTIPLIER = EFFECTIVE_CREDITS_PER_SECOND / DECART_CREDITS_PER_SECOND;
-// UI rate label — matches ledger billing (~2.8 credits/s, not the raw Decart API cost of 2/s).
+// UI rate label — matches ledger billing (~2.8 credits/s).
 export const DISPLAY_CREDITS_PER_SECOND = Math.round(EFFECTIVE_CREDITS_PER_SECOND * 10) / 10;
 export const LOW_CREDIT_THRESHOLD = 40;
 export const HEARTBEAT_INTERVAL_MS = 1000;
@@ -151,7 +151,7 @@ export function buildAccessRequestPriceListMessage({
 
 export function getAccessSalePlanFeatures(plan) {
   const features = [
-    "Real-time face transform (Lucy 2.5)",
+    "Real-time character swap (Vidu S2)",
     "Web studio + Windows desktop app",
     `${formatLiveTimeFromCredits(plan.credits)} live (approx.)`,
   ];
@@ -187,7 +187,7 @@ export function formatRemainingLiveTime(credits) {
 /** Marketing feature bullets for studio credit-pack tiles. */
 export function getPricingTierFeatures(credits) {
   const features = [
-    "Real-time face transform (Lucy 2.5)",
+    "Real-time character swap (Vidu S2)",
     "InspireTech virtual camera for Zoom, Discord & Teams",
     "Web studio in your browser",
     "Windows desktop app with virtual drivers",
@@ -213,3 +213,6 @@ export function getPricingTierFeatures(credits) {
   }
   return features;
 }
+
+
+

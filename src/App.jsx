@@ -1,6 +1,5 @@
 import React, { useState, useRef, useEffect } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { createDecartClient, models } from "@decartai/sdk";
 import AccessGate from "./AccessGate.jsx";
 import { LogoLockup } from "./Logo.jsx";
 import { WHATSAPP_NUMBER, WHATSAPP_DEFAULT_MESSAGE, WHATSAPP_TRIAL_PURCHASE_MESSAGE } from "./siteConfig.js";
@@ -27,6 +26,7 @@ import {
   formatRemainingLiveTime,
 } from "./pricing.js";
 import { checkForNewerShellRelease } from "./shellUpdate.js";
+import { fileToViduDataUri, startViduEditing } from "./viduEditing.js";
 import {
   assessNetworkQuality,
   NETWORK_QUALITY,
@@ -36,9 +36,7 @@ import {
   BACKGROUND_SCENES,
   OUTPUT_QUALITY_OPTIONS,
   OUTPUT_QUALITY_STORAGE_KEY,
-  SCENE_APPLY_TARGET_MS,
   STUDIO_PANEL_SECTIONS,
-  findBackgroundScene,
   getOutputQualityConfig,
   readStoredOutputQuality,
   studioNavSections,
@@ -53,7 +51,7 @@ function formatStatusDisplay(raw) {
     "DEVICE READY // AWAITING DISPATCH": "Camera ready",
     "PAYLOAD READY FOR TRANSMISSION": "Reference loaded",
     "PROVISIONING MEDIA INPUTS...": "Starting camera…",
-    "HANDSHAKING WITH DECART WEBRTC CLUSTER...": "Connecting…",
+    "HANDSHAKING WITH VIDU REALTIME EDITING...": "Connecting…",
     "CONNECTED — WAITING FOR TRANSFORM…": "Connected · waiting for video…",
     "GENERATING TRANSFORM…": "Generating…",
     "COMPUTE LINK ONLINE // REALTIME TRANSFORMATION TERMINAL": "Live",
@@ -67,7 +65,7 @@ function formatStatusDisplay(raw) {
     "REDIRECTING TO CHECKOUT...": "Opening checkout…",
     "OPENING CHECKOUT": "Opening checkout…",
     "TRIAL CHECKOUT LOCKED — CONTACT ADMIN TO PURCHASE": "Trial ended · contact admin to buy",
-    "DECART RECONNECTING…": "Reconnecting…",
+    "VIDU RECONNECTING…": "Reconnecting…",
   };
   if (exact[raw]) return exact[raw];
   if (raw.startsWith("OPENING CHECKOUT")) return "Opening checkout…";
@@ -86,12 +84,9 @@ function formatStatusDisplay(raw) {
   return raw;
 }
 
-// Dev-only fallback when ledger Decart token mint is unavailable locally.
-const MY_DECART_KEY = (import.meta.env?.VITE_DECART_API_KEY || "").trim();
-
 // How long a live transformation session is allowed to run before auto-stopping.
-// Paid users: no UX cap (credits / Decart session token decide).
-// Trial accounts: Lucy-style 60s Decart maxSessionDuration + client backup stop.
+// Paid users: no UX cap (credits decide).
+// Trial accounts: 60s max plus a client-side backup stop.
 const TRIAL_MAX_SESSION_SECONDS = 60;
 
 // --- Real credit ledger backend --------------------------------------------
@@ -121,9 +116,9 @@ function getStreamFacingMode(stream) {
   return stream?.getVideoTracks?.()[0]?.getSettings?.()?.facingMode || "";
 }
 
-// Decart pre-flips the input so movement matches what you see (raise right hand → right on screen).
-// Desktop webcams usually omit facingMode, so default to true per Decart docs.
-function resolveDecartMirrorMode(stream) {
+// The realtime renderer pre-flips the input so movement matches what you see.
+// Desktop webcams usually omit facingMode, so default to mirrored.
+function resolveMirrorMode(stream) {
   const facingMode = getStreamFacingMode(stream);
   if (facingMode === "environment") return false;
   if (facingMode === "user") return "auto";
@@ -131,7 +126,7 @@ function resolveDecartMirrorMode(stream) {
 }
 
 function resolveLocalPreviewMirror(stream) {
-  return resolveDecartMirrorMode(stream) !== false;
+  return resolveMirrorMode(stream) !== false;
 }
 
 function drawVideoFrame(ctx, video, destWidth, destHeight, fit = "cover", options = {}) {
@@ -200,15 +195,13 @@ function drawVideoFrame(ctx, video, destWidth, destHeight, fit = "cover", option
 }
 
 const REFERENCE_UPLOAD_MAX_EDGE = 1920;
-const DECART_PREWARM_TTL_MS = 4 * 60 * 1000;
-/** Abort & disconnect Decart if transform video never arrives (caps Decart metering). */
+/** Abort if the transformed video never arrives. */
 const TRANSFORM_CONNECT_TIMEOUT_MS = 8000;
 /** Desktop: WebRTC + first frame often needs longer than web (cold start / scene upload). */
 const TRANSFORM_CONNECT_TIMEOUT_DESKTOP_MS = 20000;
 /** Absolute ceiling while realtime.connect() itself is still in flight. */
 const TRANSFORM_HANDSHAKE_CEILING_MS = 45000;
 const TRANSFORM_HANDSHAKE_CEILING_DESKTOP_MS = 60000;
-const DECART_PRESET_DEDUP_MS = 900;
 
 function drawIdleVirtualCamFrame(ctx, width, height) {
   ctx.fillStyle = "#000000";
@@ -261,7 +254,7 @@ function drawHtmlImageCover(ctx, img, destX, destY, destWidth, destHeight) {
 }
 
 /**
- * Decart accepts only one reference image. Scene presets are empty rooms, so we
+ * Vidu accepts only one reference image. Scene presets are empty rooms, so we
  * composite the character photo onto the scene JPG — same structure as a
  * reference photo that already has person + environment.
  */
@@ -300,10 +293,10 @@ async function composeSceneReferenceImage(sceneFile, characterFile) {
   return new File([blob], `${sceneStem}-with-character.jpg`, { type: "image/jpeg" });
 }
 
-async function prepareReferenceImageForUpload(file) {
+async function prepareReferenceImageForUpload(file, { enhance = false } = {}) {
   if (!file || typeof document === "undefined") return file;
   if (!String(file.type || "").startsWith("image/")) return file;
-  if (file.size < 450_000 && /jpe?g$/i.test(file.type)) return file;
+  if (!enhance && file.size < 450_000 && /jpe?g$/i.test(file.type)) return file;
 
   const objectUrl = URL.createObjectURL(file);
   try {
@@ -314,17 +307,35 @@ async function prepareReferenceImageForUpload(file) {
       img.src = objectUrl;
     });
     const maxEdge = Math.max(image.naturalWidth || 0, image.naturalHeight || 0);
-    const scale = maxEdge > REFERENCE_UPLOAD_MAX_EDGE ? REFERENCE_UPLOAD_MAX_EDGE / maxEdge : 1;
-    const width = Math.max(1, Math.round((image.naturalWidth || 1) * scale));
-    const height = Math.max(1, Math.round((image.naturalHeight || 1) * scale));
-    const canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return file;
-    ctx.drawImage(image, 0, 0, width, height);
-    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.96));
+    const edgeLimit = enhance ? Math.max(REFERENCE_UPLOAD_MAX_EDGE, 2560) : REFERENCE_UPLOAD_MAX_EDGE;
+    const baseScale = maxEdge > edgeLimit ? edgeLimit / maxEdge : 1;
+    const quality = enhance ? 0.99 : 0.96;
+
+    const encode = async (targetWidth, targetHeight, targetQuality) => {
+      const canvas = document.createElement("canvas");
+      canvas.width = targetWidth;
+      canvas.height = targetHeight;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return null;
+      ctx.drawImage(image, 0, 0, targetWidth, targetHeight);
+      return new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", targetQuality));
+    };
+
+    let width = Math.max(1, Math.round((image.naturalWidth || 1) * baseScale));
+    let height = Math.max(1, Math.round((image.naturalHeight || 1) * baseScale));
+    let blob = await encode(width, height, quality);
     if (!blob) return file;
+
+    // Vidu rejects references over 4 MB — step down if enhanced output is too heavy.
+    let attempts = 0;
+    while (blob.size > 3.9 * 1024 * 1024 && attempts < 3) {
+      width = Math.max(1, Math.round(width * 0.8));
+      height = Math.max(1, Math.round(height * 0.8));
+      blob = await encode(width, height, 0.9);
+      attempts += 1;
+      if (!blob) return file;
+    }
+
     const baseName = file.name.replace(/\.[^.]+$/, "") || "reference";
     return new File([blob], `${baseName}.jpg`, { type: "image/jpeg" });
   } catch {
@@ -334,7 +345,22 @@ async function prepareReferenceImageForUpload(file) {
   }
 }
 
-// Lucy 2.5 wants short prompts (≈4 sentences). Long stacks break enhance and can yield no edit.
+async function assetUrlToDataUri(url) {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Could not load background image (HTTP ${res.status}).`);
+  const blob = await res.blob();
+  if (blob.size > 4 * 1024 * 1024) {
+    throw new Error("Background image is too large for Vidu — keep it under 4 MB.");
+  }
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(new Error("Could not read the background image."));
+    reader.readAsDataURL(blob);
+  });
+}
+
+// Keep prompts short and focused - long stacks can yield no edit.
 const DEFAULT_TRANSFORMATION_PROMPT =
   "Substitute the character in the video with the person in the reference image.";
 const CHARACTER_WITH_REF_PROMPT =
@@ -398,7 +424,7 @@ function composeLayeredPrompt(userText, hasReferenceImage = true, options = {}) 
   const backgroundClause = useReferenceBackground
     ? composeReferenceBackgroundPrompt(options)
     : composeBackgroundOnlyPrompt(trimmed || DEFAULT_BACKGROUND_PROMPT);
-  // Decart: one focused edit type per sentence — background + character swap.
+  // Vidu: one focused edit per sentence - character swap.
   return `${backgroundClause} ${CHARACTER_WITH_REF_PROMPT}`;
 }
 
@@ -440,10 +466,6 @@ function composeTransformationPrompt(userText, hasReferenceImage = true, options
   return ensureCharacterFidelity(`${DEFAULT_TRANSFORMATION_PROMPT} ${trimmed}`);
 }
 
-function shouldEnhanceDecartPrompt(_userText, enhanceEnabled) {
-  // Lucy 2.5 expects enhance on — it rewrites prompts into Decart's structured format.
-  return enhanceEnabled !== false;
-}
 
 // Real-time voice conversion server (voice-rt-server on RunPod) — a
 // continuous WebSocket alternative to the ElevenLabs chunk-based pipeline
@@ -461,6 +483,7 @@ export default function App() {
   const [status, setStatus] = useState("SYSTEM STANDBY");
   const [selectedFile, setSelectedFile] = useState(null);
   const [imagePreview, setImagePreview] = useState(null);
+  const [referenceSlots, setReferenceSlots] = useState([null, null, null]);
 
   const [latency, setLatency] = useState("0 ms");
   const [fps, setFps] = useState(0);
@@ -479,7 +502,6 @@ export default function App() {
   const [showCustomPrompt, setShowCustomPrompt] = useState(false);
   const [promptApplyBusy, setPromptApplyBusy] = useState(false);
   const [promptApplyNote, setPromptApplyNote] = useState("");
-  const [activeModel, setActiveModel] = useState("lucy-realtime-v2.5");
 
   // --- Voice changer state ---
   const [voiceChangerEnabled, setVoiceChangerEnabled] = useState(false);
@@ -520,17 +542,10 @@ export default function App() {
       return true;
     }
   });
+  const [mobileCameraPrimed, setMobileCameraPrimed] = useState(false);
   const selectedVideoDeviceIdRef = useRef("");
   const selectedVideoDeviceLabelRef = useRef("");
   const selectedAudioDeviceIdRef = useRef("");
-
-  const MODEL_ID_MAP = {
-    "lucy-realtime-v2.5": "lucy-2.5", // current flagship — released after this app was first built
-    "lucy-realtime-v2.1": "lucy-2.1",
-    "lucy-speed-v1.9": "lucy-1.9",
-  };
-  const getModelId = () => MODEL_ID_MAP[activeModel] || "lucy-2.5";
-  const getRealtimeModel = () => models.realtime(getModelId());
 
   // --- Access token (given to you by the admin — see ledger-backend README) ---
   const [accessToken, setAccessToken] = useState(() => {
@@ -667,18 +682,16 @@ export default function App() {
   const companionAudioRef = useRef(null);
   const desktopCaptureFrameRef = useRef(null); // requestAnimationFrame id, only used inside the Electron shell
   const fileInputRef = useRef(null);
+  const referenceSlotInputRef = useRef(null);
+  const pendingReferenceSlotRef = useRef(0);
   const localStreamRef = useRef(null);
-  const realtimeClientRef = useRef(null);
+  const viduControllerRef = useRef(null);
+  const sceneDataUriCacheRef = useRef(new Map());
   const referenceImageRefId = useRef(null);
   const referenceImageSourceRef = useRef(null);
   const referenceBoundToFileRef = useRef(null);
   const referenceUploadGenerationRef = useRef(0);
   const imagePreviewUrlRef = useRef(null);
-  const activeScenePromptRef = useRef(null);
-  const activeSceneUseRefBackgroundRef = useRef(false);
-  const activeSceneImageIdRef = useRef("");
-  const sceneCompositeCacheRef = useRef(new Map());
-  const decartSetGuardRef = useRef({ inFlight: false, lastKey: "", lastAt: 0, reconnectAt: 0 });
   const fpsIntervalRef = useRef(null);
   const outputMetricsRef = useRef({ frameTimes: [] });
   const clockTimerRef = useRef(null); // the local 5-min UX countdown (not billing)
@@ -709,7 +722,6 @@ export default function App() {
       : false
   );
   const nativeVideoFullscreenRef = useRef(false);
-  const decartPrewarmRef = useRef({ apiKey: null, fetchedAt: 0, expiresAt: null, uploadPromise: null });
   const trialSessionCapRef = useRef(0);
   const preparedReferenceFileRef = useRef(null);
   const stopTransformationRef = useRef(() => {});
@@ -747,9 +759,7 @@ export default function App() {
   const voicePreviewObjectUrlRef = useRef(null);
 
   const buildVideoConstraints = (deviceId, { strictDevice = false, relaxed = false } = {}) => {
-    const model = getRealtimeModel();
-    const targetWidth = model.width;
-    const targetHeight = model.height;
+    const { virtualWidth: targetWidth, virtualHeight: targetHeight } = getOutputQualityConfig(outputQuality);
     const constraints = {
       frameRate: relaxed ? { ideal: 30 } : { ideal: 30, max: 30 },
       width: relaxed ? { ideal: targetWidth } : { ideal: targetWidth, max: targetWidth },
@@ -766,12 +776,12 @@ export default function App() {
 
   const applyStableVideoTrackSettings = (track) => {
     if (!track?.applyConstraints) return;
-    const model = getRealtimeModel();
+    const { virtualWidth, virtualHeight } = getOutputQualityConfig(outputQuality);
     track
       .applyConstraints({
         frameRate: { ideal: 30, max: 30 },
-        width: { ideal: model.width, max: model.width },
-        height: { ideal: model.height, max: model.height },
+        width: { ideal: virtualWidth, max: virtualWidth },
+        height: { ideal: virtualHeight, max: virtualHeight },
       })
       .catch(() => {});
   };
@@ -871,13 +881,6 @@ export default function App() {
     if (typeof window === "undefined") return;
     window.localStorage.setItem(OUTPUT_QUALITY_STORAGE_KEY, outputQuality);
   }, [outputQuality]);
-
-  // Prewarm Decart credentials + reference upload while idle — no realtime session opened.
-  useEffect(() => {
-    if (!accessToken || !selectedFile || !cameraActive || ledgerUnreachable) return;
-    void prewarmReferenceImageUpload();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [accessToken, selectedFile, cameraActive, ledgerUnreachable, useReferenceBackground]);
 
   const stopLocalVideoStream = () => {
     if (localStreamRef.current) {
@@ -1206,11 +1209,11 @@ export default function App() {
     allowPurchaseRef.current = allowPurchase;
   }, [allowPurchase]);
 
-  // Closing the tab/window without Stop leaves Decart billing your API key while
-  // the ledger stops deducting — tear down the full live pipeline on page hide.
+  // Closing the tab/window without Stop can leave a Vidu session open —
+  // tear down the full live pipeline on page hide.
   useEffect(() => {
     const cleanupLiveSession = () => {
-      if (isRunningRef.current || realtimeClientRef.current || billingSessionIdRef.current) {
+      if (isRunningRef.current || billingSessionIdRef.current) {
         stopTransformationRef.current();
       }
     };
@@ -1736,7 +1739,7 @@ export default function App() {
   // into a real system virtual camera via Unity Capture. Nothing here
   // affects regular web use at all.
   // Virtual cam feed is CPU-bound (full RGBA readback over IPC). Cap feed size at 720p
-  // even when Decart outputs 1080p — preview stays sharp; calling apps get smoother fps.
+  // even at 1080p output - preview stays sharp; calling apps get smoother fps.
   const COMPANION_FEED_MAX_WIDTH = 1280;
   const COMPANION_FEED_MAX_HEIGHT = 720;
   const COMPANION_LIVE_FPS = 30;
@@ -2455,7 +2458,7 @@ export default function App() {
   // cycle always produces a valid file). Each clip is sent to the backend,
   // converted by ElevenLabs, decoded, and scheduled to play back-to-back on
   // a Web Audio destination node — which becomes a real MediaStreamTrack we
-  // swap in for the raw mic track before this is ever sent to Decart.
+  // swap in for the raw mic track before it is sent to the renderer.
 
   // Voice-activity gate: averaging loudness across an ENTIRE recorded clip
   // (an earlier approach) dilutes a short spoken word into a low average,
@@ -2481,12 +2484,12 @@ export default function App() {
   const RTC_MIC_GAIN = 2.5;
 
   // One output bus → MediaStreamDestination only. Playback during transformation
-  // uses the same path as raw mic: Decart echoes input audio on the output video.
+  // uses the same path as raw mic: the renderer echoes input audio on the output video.
   const createVoiceOutputSession = (audioCtx) => {
-    const decartDestination = audioCtx.createMediaStreamDestination();
+    const outputDestination = audioCtx.createMediaStreamDestination();
     const bus = audioCtx.createGain();
     bus.gain.value = 1;
-    bus.connect(decartDestination);
+    bus.connect(outputDestination);
 
     let queueTime = audioCtx.currentTime;
     let playbackChain = Promise.resolve();
@@ -2558,7 +2561,7 @@ export default function App() {
       }).catch((err) => console.error("Voice playback failed:", err));
     };
 
-    return { stream: decartDestination.stream, decartDestination, bus, schedulePcmInt16, playEncodedChunk, resetQueue, ensureRunning };
+    return { stream: outputDestination.stream, outputDestination, bus, schedulePcmInt16, playEncodedChunk, resetQueue, ensureRunning };
   };
 
   const pickRecorderMimeType = () => {
@@ -2650,7 +2653,7 @@ export default function App() {
     await audioCtx.resume().catch(() => {});
     const session = createVoiceOutputSession(audioCtx);
     audioContextRef.current = audioCtx;
-    voiceDestinationRef.current = session.decartDestination;
+    voiceDestinationRef.current = session.outputDestination;
     voiceSessionRef.current = session;
     voiceChangerActiveRef.current = true;
     noiseFloorRef.current = 0.01; // fan rooms: start closer to typical steady hum
@@ -2788,7 +2791,7 @@ export default function App() {
   // main thread, which forwards it over the socket; converted frames come
   // back the same way and get scheduled onto the same kind of Web Audio
   // destination node used by the ElevenLabs pipeline above, so the rest of
-  // the app (feeding this into the Decart stream) doesn't need to know or
+  // the app (feeding this into the renderer) doesn't need to know or
   // care which engine produced it.
   const startRealtimeVoiceCapture = async (micStream) => {
     const micTrack = micStream.getAudioTracks()[0];
@@ -2808,7 +2811,7 @@ export default function App() {
     await audioCtx.resume().catch(() => {});
     const session = createVoiceOutputSession(audioCtx);
     audioContextRef.current = audioCtx;
-    voiceDestinationRef.current = session.decartDestination;
+    voiceDestinationRef.current = session.outputDestination;
     voiceSessionRef.current = session;
 
     try {
@@ -3008,8 +3011,8 @@ export default function App() {
   };
 
 
-  // Elapsed-time display only — no auto-stop tied to this anymore. Lucy 2.5
-  // is explicitly designed to run indefinitely (Decart's own "Smart History
+  // Elapsed-time display only - no auto-stop tied to this.
+  // The renderer is designed to run indefinitely (its own "Smart History
   // Augmentation" is meant to prevent quality drift over long sessions), so
   // the old 5-minute hard cutoff was an artificial limit, not a real
   // technical or quality requirement. The only thing that still ends a
@@ -3055,7 +3058,7 @@ export default function App() {
   };
 
   // Opens a server billing session and starts the elapsed clock + heartbeat.
-  // Called on the first Decart generationTick — connect/handshake time is not billed.
+  // Called on the first transformed frame - connect/handshake time is not billed.
   const beginBillingSession = async (decartBaselineSeconds = 0) => {
     const decartBaseline = Math.max(0, Number(decartBaselineSeconds) || 0);
     try {
@@ -3267,6 +3270,37 @@ export default function App() {
     }
   };
 
+  // Mobile has no local preview element, so holding a getUserMedia stream until
+  // Start only fights AliRTC for the camera. Acquire permission + device labels
+  // inside the user gesture, then release the device immediately.
+  const primeMobileCamera = async () => {
+    try {
+      setStatus("PROVISIONING MEDIA INPUTS...");
+      stopLocalVideoStream();
+      const stream = await openCameraStream(selectedVideoDeviceIdRef.current || undefined);
+      const videoTrack = stream.getVideoTracks()[0];
+      const activeDeviceId = videoTrack?.getSettings?.()?.deviceId;
+      const activeLabel = videoTrack?.label;
+      stream.getTracks().forEach((track) => track.stop());
+      if (activeDeviceId) {
+        selectedVideoDeviceIdRef.current = activeDeviceId;
+        setSelectedVideoDeviceId(activeDeviceId);
+      }
+      if (activeLabel) {
+        selectedVideoDeviceLabelRef.current = activeLabel;
+      }
+      await refreshMediaDevices();
+      setMobileCameraPrimed(true);
+      setStatus("DEVICE READY // AWAITING DISPATCH");
+      return true;
+    } catch (err) {
+      console.error("Camera access failed:", err);
+      const reason = err?.name ? `${err.name}${err.message ? ` — ${err.message}` : ""}` : (err?.message || "unknown error");
+      setStatus(`HARDWARE ERROR: ${reason}`);
+      return false;
+    }
+  };
+
   const handleVideoDeviceChange = async (deviceId) => {
     selectedVideoDeviceIdRef.current = deviceId;
     const picked = videoDevices.find((device) => device.deviceId === deviceId);
@@ -3294,16 +3328,12 @@ export default function App() {
     }
   };
 
-  const handleMobileMicEnabledChange = async (enabled) => {
+  const handleMobileMicEnabledChange = (enabled) => {
     setMobileMicEnabled(enabled);
     try {
       window.localStorage.setItem("inspiretech_mobile_mic", enabled ? "1" : "0");
     } catch {
       // ignore storage failures
-    }
-    if (isRunning) return;
-    if (cameraActive) {
-      await startCamera(selectedVideoDeviceIdRef.current);
     }
   };
 
@@ -3313,12 +3343,142 @@ export default function App() {
     referenceBoundToFileRef.current = null;
     referenceImageSourceRef.current = null;
     preparedReferenceFileRef.current = null;
-    decartPrewarmRef.current.uploadPromise = null;
-    sceneCompositeCacheRef.current.clear();
   };
 
   const referenceCacheMatchesCurrentFile = () =>
     Boolean(selectedFile && referenceBoundToFileRef.current === selectedFile && referenceImageRefId.current);
+
+  const getSceneImageUrl = (scene) => {
+    const cache = sceneDataUriCacheRef.current;
+    if (!cache.has(scene.id)) {
+      const pending = assetUrlToDataUri(scene.image).catch((err) => {
+        cache.delete(scene.id);
+        throw err;
+      });
+      cache.set(scene.id, pending);
+    }
+    return cache.get(scene.id);
+  };
+
+  const applyViduEdit = async ({ imageUrl, editingType, sceneId = "", note = "" }) => {
+    const controller = viduControllerRef.current;
+    if (!controller) {
+      setActiveBackgroundSceneId(sceneId);
+      setBackgroundUpdatedNote(note);
+      return;
+    }
+    setApplyingSceneId(sceneId || editingType || "custom");
+    setSceneTransitionActive(true);
+    setStatus("SWITCHING VIDU SCENE...");
+    try {
+      controller.switchPrompt({ imageUrl, editingType });
+      setActiveBackgroundSceneId(sceneId);
+      setBackgroundUpdatedNote(note);
+      setStatus("SCENE UPDATED // LIVE TRANSFORM");
+      window.setTimeout(() => setSceneTransitionActive(false), 2000);
+      window.setTimeout(() => setApplyingSceneId(""), 1600);
+      window.setTimeout(() => setBackgroundUpdatedNote(""), 4000);
+    } catch (err) {
+      setSceneTransitionActive(false);
+      setApplyingSceneId("");
+      setStatus(`VIDU SWITCH FAILED: ${err?.message || "try again"}`);
+    }
+  };
+
+  const selectBackgroundScene = async (scene) => {
+    if (!backgroundChangerAccess) return;
+    setUseReferenceBackground(false);
+    if (!viduControllerRef.current) {
+      setActiveBackgroundSceneId(scene.id);
+      setBackgroundUpdatedNote(`“${scene.label}” will start with your next live session.`);
+      setStatus("SCENE PRESET SELECTED");
+      return;
+    }
+    setApplyingSceneId(scene.id);
+    try {
+      const imageUrl = await getSceneImageUrl(scene);
+      await applyViduEdit({
+        imageUrl,
+        editingType: "background_replacement",
+        sceneId: scene.id,
+        note: `Background: ${scene.label}`,
+      });
+    } catch (err) {
+      setApplyingSceneId("");
+      setStatus(`SCENE LOAD FAILED: ${err?.message || "try again"}`);
+    }
+  };
+
+  const selectCharacterMode = async () => {
+    setUseReferenceBackground(false);
+    setActiveBackgroundSceneId("");
+    if (!viduControllerRef.current) {
+      setBackgroundUpdatedNote("Character swap selected for the next session.");
+      setStatus("CHARACTER SWAP SELECTED");
+      return;
+    }
+    if (!selectedFile) {
+      setStatus("UPLOAD A REFERENCE PHOTO FIRST");
+      return;
+    }
+    try {
+      setStatus("SWITCHING VIDU REFERENCE...");
+      const prepared = await prepareReferenceImageForUpload(selectedFile, { enhance: enhanceMask });
+      const imageUrl = await fileToViduDataUri(prepared);
+      await applyViduEdit({
+        imageUrl,
+        editingType: "subject_replacement",
+        note: "Character swap active",
+      });
+    } catch (err) {
+      setStatus(`VIDU SWITCH FAILED: ${err?.message || "try again"}`);
+    }
+  };
+
+  const handleReferenceBackgroundToggle = async (checked) => {
+    if (!backgroundChangerAccess) return;
+    setUseReferenceBackground(checked);
+    setActiveBackgroundSceneId("");
+    if (!viduControllerRef.current) {
+      setBackgroundUpdatedNote(
+        checked ? "Reference photo background selected for the next session." : "Character swap selected."
+      );
+      return;
+    }
+    if (!selectedFile) return;
+    try {
+      setStatus("SWITCHING VIDU BACKGROUND...");
+      const prepared = await prepareReferenceImageForUpload(selectedFile, { enhance: enhanceMask });
+      const imageUrl = await fileToViduDataUri(prepared);
+      await applyViduEdit({
+        imageUrl,
+        editingType: checked ? "background_replacement" : "subject_replacement",
+        note: checked ? "Reference photo as background" : "Character swap active",
+      });
+    } catch (err) {
+      setStatus(`VIDU SWITCH FAILED: ${err?.message || "try again"}`);
+    }
+  };
+
+  // Vidu can swap the reference image / scenario live via switch_prompt.
+  const switchViduReference = async (file) => {
+    const controller = viduControllerRef.current;
+    if (!controller) return;
+    try {
+      setStatus("SWITCHING VIDU REFERENCE...");
+      setActiveBackgroundSceneId("");
+      const prepared = await prepareReferenceImageForUpload(file, { enhance: enhanceMask });
+      const imageUrl = await fileToViduDataUri(prepared);
+      if (viduControllerRef.current !== controller) return;
+      controller.switchPrompt({
+        imageUrl,
+        editingType: useReferenceBackground ? "background_replacement" : "subject_replacement",
+      });
+      setStatus("SCENE UPDATED // LIVE TRANSFORM");
+    } catch (err) {
+      setStatus(`VIDU SWITCH FAILED: ${err?.message || "try again"}`);
+    }
+  };
 
   const handleFileChange = (file) => {
     if (!file) return;
@@ -3331,8 +3491,46 @@ export default function App() {
     const previewUrl = URL.createObjectURL(file);
     imagePreviewUrlRef.current = previewUrl;
     setImagePreview(previewUrl);
+    if (viduControllerRef.current) {
+      void switchViduReference(file);
+      return;
+    }
     setStatus("PAYLOAD READY FOR TRANSMISSION");
-    void prewarmReferenceImageUpload(file);
+  };
+
+  const handleReferenceSlotUpload = (index, file) => {
+    if (!file) return;
+    const preview = URL.createObjectURL(file);
+    setReferenceSlots((prev) => {
+      const next = [...prev];
+      const existing = next[index];
+      if (existing?.preview) URL.revokeObjectURL(existing.preview);
+      next[index] = { file, preview };
+      return next;
+    });
+    handleFileChange(file);
+  };
+
+  const openReferenceSlot = (index) => {
+    pendingReferenceSlotRef.current = index;
+    if (referenceSlotInputRef.current) {
+      referenceSlotInputRef.current.value = "";
+      referenceSlotInputRef.current.click();
+    }
+  };
+
+  const selectReferenceSlot = (index) => {
+    const slot = referenceSlots[index];
+    if (slot?.file) {
+      if (selectedFile !== slot.file) handleFileChange(slot.file);
+      return;
+    }
+    openReferenceSlot(index);
+  };
+
+  const openNextReferenceSlot = () => {
+    const emptyIndex = referenceSlots.findIndex((slot) => !slot);
+    openReferenceSlot(emptyIndex === -1 ? 0 : emptyIndex);
   };
 
   const getPromptComposeOptions = () => ({
@@ -3346,534 +3544,123 @@ export default function App() {
     return text;
   };
 
-  const getDecartPrompt = () =>
-    composeTransformationPrompt(getPromptText(), Boolean(selectedFile), getPromptComposeOptions());
 
-  const getDecartEnhance = (sourcePrompt = getPromptText()) => {
-    // Character reference swaps need enhance so Lucy structures full-body + lip-sync instructions.
-    if (selectedFile) return true;
-    const composeOptions = getPromptComposeOptions();
-    if (composeOptions.useReferenceBackground) return true;
-    return shouldEnhanceDecartPrompt(sourcePrompt, enhanceMask);
-  };
-
-  const ensureDecartApiKey = async ({ forceRefresh = false } = {}) => {
-    const now = Date.now();
-    const cached = decartPrewarmRef.current;
-    const expiresAtMs = cached.expiresAt ? Date.parse(cached.expiresAt) : NaN;
-    const notExpired =
-      !Number.isFinite(expiresAtMs) || now < expiresAtMs - 20_000; // refresh 20s before Decart expiry
-    if (
-      !forceRefresh &&
-      cached.apiKey &&
-      now - cached.fetchedAt < DECART_PREWARM_TTL_MS &&
-      notExpired
-    ) {
-      return cached.apiKey;
-    }
-    const auth = await fetchDecartRealtimeCredentials(getModelId());
-    if (!auth?.apiKey) return null;
-    decartPrewarmRef.current = {
-      ...decartPrewarmRef.current,
-      apiKey: auth.apiKey,
-      fetchedAt: now,
-      expiresAt: auth.expiresAt || null,
-    };
-    const trialCapFromLedger = Number(auth.maxSessionDuration);
-    trialSessionCapRef.current =
-      auth.isTrial || (isTrialAccountRef.current && !allowPurchaseRef.current)
-        ? Math.max(10, Math.min(TRIAL_MAX_SESSION_SECONDS, Number.isFinite(trialCapFromLedger) ? trialCapFromLedger : TRIAL_MAX_SESSION_SECONDS))
-        : 0;
-    return auth.apiKey;
-  };
-
-  const clearDecartApiKeyCache = () => {
-    decartPrewarmRef.current = {
-      ...decartPrewarmRef.current,
-      apiKey: null,
-      fetchedAt: 0,
-      expiresAt: null,
-    };
-  };
-
-  const getReferenceUploadFile = async (fileOverride) => {
-    const sourceFile = fileOverride ?? selectedFile;
-    if (!sourceFile) return null;
-    if (
-      preparedReferenceFileRef.current &&
-      preparedReferenceFileRef.current.source === sourceFile
-    ) {
-      return preparedReferenceFileRef.current.file;
-    }
-    const prepareGeneration = referenceUploadGenerationRef.current;
-    const prepared = await prepareReferenceImageForUpload(sourceFile);
-    if (prepareGeneration !== referenceUploadGenerationRef.current) return prepared;
-    preparedReferenceFileRef.current = { source: sourceFile, file: prepared };
-    return prepared;
-  };
-
-  const resolveReferenceImage = async (client, fileOverride) => {
-    const sourceFile = fileOverride ?? selectedFile;
-    if (!sourceFile) return null;
-    const uploadGeneration = referenceUploadGenerationRef.current;
-    const uploadFile = await getReferenceUploadFile(sourceFile);
-    if (uploadGeneration !== referenceUploadGenerationRef.current) {
-      return uploadFile;
-    }
-
-    if (
-      referenceImageRefId.current &&
-      referenceBoundToFileRef.current === sourceFile
-    ) {
-      return referenceImageRefId.current;
-    }
-
+  const assertViduConfigured = async () => {
+    let res;
     try {
-      const uploaded = await client.files.upload(uploadFile, { ttlSeconds: "persistent" });
-      if (uploadGeneration !== referenceUploadGenerationRef.current) {
-        return uploadFile;
-      }
-      referenceImageRefId.current = uploaded.id;
-      referenceBoundToFileRef.current = sourceFile;
-      referenceImageSourceRef.current = uploadFile;
-      return uploaded.id;
-    } catch (err) {
-      console.warn("[InspireTech] Reference image upload failed — using inline bytes", err);
-      return uploadFile;
+      res = await fetch(`${LEDGER_URL}/api/vidu/config`, { headers: authHeaders() });
+    } catch {
+      throw new Error(
+        "Cannot reach the ledger backend to check Vidu config. Make sure it is running."
+      );
+    }
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401 || res.status === 403) {
+      handleTokenRejected(data.error || "Your access token was rejected. Please re-enter it.");
+      throw new Error("Access token rejected.");
+    }
+    if (!res.ok) {
+      throw new Error(data.error || `Vidu config check failed (HTTP ${res.status}).`);
+    }
+    if (!data.has_api_key) {
+      throw new Error(
+        "Vidu is not configured on the server. Add VIDU_API_KEY to ledger-backend/.env and restart the backend."
+      );
     }
   };
 
-  const prewarmReferenceImageUpload = async (fileOverride) => {
-    const sourceFile = fileOverride ?? selectedFile;
-    if (!sourceFile || !accessToken || ledgerUnreachable) return;
-    if (referenceCacheMatchesCurrentFile() && referenceBoundToFileRef.current === sourceFile) return;
-    if (decartPrewarmRef.current.uploadPromise) return decartPrewarmRef.current.uploadPromise;
-    const run = async () => {
-      const apiKey = await ensureDecartApiKey();
-      if (!apiKey || !sourceFile) return;
-      if (referenceBoundToFileRef.current === sourceFile && referenceImageRefId.current) return;
-      const client = createDecartClient({ apiKey });
-      await resolveReferenceImage(client, sourceFile);
-    };
-    decartPrewarmRef.current.uploadPromise = run();
-    try {
-      await decartPrewarmRef.current.uploadPromise;
-    } catch (err) {
-      console.warn("[InspireTech] Reference prewarm failed:", err);
-    } finally {
-      decartPrewarmRef.current.uploadPromise = null;
-    }
-  };
+  const startViduSession = async () => {
+    if (!selectedFile) throw new Error("Choose a reference image first.");
+    setStatus("CHECKING VIDU CONFIG...");
+    await assertViduConfigured();
 
-  const fetchSceneImageFile = async (scene) => {
-    if (!scene?.image) throw new Error("Scene has no preview image");
-    const response = await fetch(scene.image);
-    if (!response.ok) {
-      throw new Error(`Could not load scene image (${response.status})`);
-    }
-    const blob = await response.blob();
-    return new File([blob], `${scene.id}.jpg`, { type: blob.type || "image/jpeg" });
-  };
-
-  const resolveSceneCompositeReference = async (client, scene) => {
-    if (!scene?.id || !scene?.image || !selectedFile) return null;
-
-    const characterFile = await getReferenceUploadFile(selectedFile);
-    const cacheKey = `${scene.id}|${selectedFile.name}|${selectedFile.size}|${selectedFile.lastModified}`;
-    const cached = sceneCompositeCacheRef.current.get(cacheKey);
-    if (cached?.fileId) return cached.fileId;
-
-    const sceneFile = await fetchSceneImageFile(scene);
-    const compositeFile = await composeSceneReferenceImage(sceneFile, characterFile);
-
-    try {
-      const uploaded = await client.files.upload(compositeFile, { ttlSeconds: "persistent" });
-      sceneCompositeCacheRef.current.set(cacheKey, { fileId: uploaded.id, uploadedAt: Date.now() });
-      return uploaded.id;
-    } catch (err) {
-      console.warn("[InspireTech] Scene composite upload failed — using inline bytes", err);
-      return compositeFile;
-    }
-  };
-
-  const ensureReferenceImagePayload = async (client) => {
-    if (!selectedFile) return null;
-    if (referenceCacheMatchesCurrentFile() && referenceImageRefId.current) {
-      return referenceImageRefId.current;
-    }
-    return resolveReferenceImage(client, selectedFile);
-  };
-
-  const getDecartClientForPush = async () => {
-    const apiKey = await ensureDecartApiKey();
-    if (!apiKey) throw new Error("Could not reach Decart");
-    return createDecartClient({ apiKey });
-  };
-
-  const pushDecartState = async (
-    session,
-    sourcePrompt,
-    { force = false, rapid = false, scene = null, useSceneReference = false } = {}
-  ) => {
-    if (!session?.isConnected?.()) return;
-
-    const hasRef = Boolean(selectedFile);
-    const composeOptions = getPromptComposeOptions();
-    const sceneReferenceMode = Boolean(
-      useSceneReference && scene?.id && !composeOptions.useReferenceBackground && hasRef
-    );
-    const referenceBackgroundMode = Boolean(composeOptions.useReferenceBackground && hasRef);
-
-    // Scene composite has person + room — use the same layered prompt as reference photo background.
-    const promptText = sceneReferenceMode
-      ? composeSceneLibraryPrompt()
-      : composeTransformationPrompt(sourcePrompt, hasRef, composeOptions);
-    const useEnhance =
-      sceneReferenceMode || referenceBackgroundMode ? true : getDecartEnhance(sourcePrompt);
-
-    const client = await getDecartClientForPush();
-    let imagePayload = null;
-    if (sceneReferenceMode) {
-      imagePayload = await resolveSceneCompositeReference(client, scene);
-      if (!imagePayload) throw new Error("Could not build scene + character reference");
-    } else if (hasRef) {
-      imagePayload = await ensureReferenceImagePayload(client);
-      if (!imagePayload) throw new Error("Could not load character reference image");
+    const activeScene = backgroundChangerAccess && activeBackgroundSceneId
+      ? BACKGROUND_SCENES.find((scene) => scene.id === activeBackgroundSceneId) || null
+      : null;
+    const audioEnabled = isMobileWebStudio ? mobileMicEnabled : true;
+    // Mobile web studio has no local preview element, so any stream from the
+    // setup "camera ready" step would contend with AliRTC's own capture.
+    if (!localVideoRef.current && localStreamRef.current) {
+      stopLocalVideoStream();
     }
 
-    const setKey = `${promptText}|${Boolean(imagePayload)}|${useEnhance}|refBg:${referenceBackgroundMode}|scene:${scene?.id || ""}|sceneRef:${sceneReferenceMode}`;
-    const now = Date.now();
-    const dedupWindow = rapid ? DECART_PRESET_DEDUP_MS : 4000;
-
-    if (!force) {
-      if (decartSetGuardRef.current.inFlight) {
-        console.info("[InspireTech] Decart set skipped (already in flight)");
-        return;
-      }
-      if (
-        decartSetGuardRef.current.lastKey === setKey &&
-        now - decartSetGuardRef.current.lastAt < dedupWindow
-      ) {
-        console.info("[InspireTech] Decart set skipped (duplicate within window)");
-        return;
-      }
-    }
-
-    decartSetGuardRef.current.inFlight = true;
-    console.info("[InspireTech] Decart set →", {
-      promptText: promptText.slice(0, 180) + (promptText.length > 180 ? "…" : ""),
-      enhance: useEnhance,
-      hasImage: Boolean(imagePayload),
-      referenceBackgroundMode,
-      sceneReferenceMode,
-      sceneId: scene?.id,
-      force,
-    });
-
-    try {
-      // Decart set() replaces the entire state — always include image when we have one or it gets cleared (fade).
-      await session.set({
-        prompt: promptText,
-        enhance: useEnhance,
-        ...(imagePayload ? { image: imagePayload } : {}),
-      });
-      decartSetGuardRef.current.lastKey = setKey;
-      decartSetGuardRef.current.lastAt = Date.now();
-    } finally {
-      decartSetGuardRef.current.inFlight = false;
-    }
-  };
-
-  const needsSceneBackground = (sourcePrompt = getPromptText()) =>
-    backgroundChangerAccess &&
-    Boolean(selectedFile) &&
-    (getPromptComposeOptions().useReferenceBackground || hasBackgroundIntent(sourcePrompt));
-
-  const reapplyDecartScene = async (session, sourcePrompt) => {
-    if (!session?.isConnected?.()) return;
-    const sceneId = activeSceneImageIdRef.current;
-    const scene = sceneId ? findBackgroundScene(sceneId) : null;
-    if (scene) {
-      await pushDecartState(session, sourcePrompt, {
-        force: true,
-        scene,
-        useSceneReference: true,
-      });
-      return;
-    }
-    if (!sourcePrompt && !activeSceneUseRefBackgroundRef.current) return;
-    await pushDecartState(session, sourcePrompt, { force: true });
-  };
-
-  const wireDecartSession = (session) => {
-    let lastState = session.getConnectionState?.() || "connecting";
-
-    session.on("error", (err) => {
-      // Non-fatal SDK/server errors during prompt updates should not tear down a recoverable session.
-      console.error("[InspireTech] Decart session error:", err);
-      setPromptApplyNote(err?.message || "Decart warning — retry Apply if output looks wrong.");
-    });
-
-    session.on("generationTick", ({ seconds }) => {
-      if (!isRunningRef.current) {
-        console.warn("[InspireTech] Decart still generating while not live — stopping");
-        stopTransformationRef.current();
-        return;
-      }
-
-      decartGenerationSecondsRef.current = seconds;
-      // Do not open billing until transform video is actually on screen —
-      // generationTick can fire during handshake while output is still blank.
-      if (!transformOutputReadyRef.current) return;
-      void ensureBillingForGeneration(seconds);
-
-      if (!billingSessionIdRef.current) return;
-
-      const billableDecartSeconds = Math.max(0, seconds - decartSecondsAtBillingStartRef.current);
-      const ledgerSeconds = sessionCreditsUsedRef.current / EFFECTIVE_CREDITS_PER_SECOND;
-      // Ledger bills ~39% above Decart API cost — stop immediately if Decart runs ahead.
-      if (billableDecartSeconds > ledgerSeconds + 8) {
-        console.warn(
-          `[InspireTech] Decart generation (${billableDecartSeconds.toFixed(0)}s billable) ahead of ledger (~${ledgerSeconds.toFixed(0)}s) — stopping`
-        );
-        setStatus("BILLING SYNC LOST — LIVE SESSION STOPPED");
-        stopTransformation();
-      }
-    });
-
-    session.on("connectionChange", (state) => {
-      const prev = lastState;
-      lastState = state;
-
-      if (state === "connecting") {
-        setStatus("HANDSHAKING WITH DECART WEBRTC CLUSTER...");
-        return;
-      }
-
-      if (state === "connected" && !transformOutputReadyRef.current) {
-        setStatus("CONNECTED — WAITING FOR TRANSFORM…");
-      }
-
-      if (state === "generating" && !billingSessionIdRef.current) {
-        setStatus("GENERATING TRANSFORM…");
-      }
-
-      if (state === "reconnecting") {
-        setStatus("DECART RECONNECTING…");
-        return;
-      }
-
-      if (
-        (state === "connected" || state === "generating") &&
-        prev === "reconnecting"
-      ) {
-        const scenePrompt = activeScenePromptRef.current;
-        const now = Date.now();
-        if (
-          realtimeClientRef.current === session &&
-          (scenePrompt || activeSceneUseRefBackgroundRef.current || activeSceneImageIdRef.current) &&
-          now - decartSetGuardRef.current.reconnectAt >= 8000
-        ) {
-          decartSetGuardRef.current.reconnectAt = now;
-          void reapplyDecartScene(session, scenePrompt).catch((err) => {
-            console.warn("[InspireTech] Scene reapply after reconnect failed:", err);
-          });
-        }
-        return;
-      }
-
-      if (state !== "disconnected") return;
-      if (realtimeClientRef.current !== session) return;
-      handleDecartSessionFault(new Error("Decart session disconnected"), "Decart disconnected");
-    });
-  };
-
-  const handleDecartSessionFault = (err, label = "Decart session error") => {
-    console.error(label, err);
-    setStatus(`CRITICAL FAULT: ${err?.message || label}`);
-    setRunningState(false);
-    clearClockTimer();
-    clearHeartbeat();
-    clearBillingOpenFallback();
-    transformOutputReadyRef.current = false;
-    const decartSession = realtimeClientRef.current;
-    realtimeClientRef.current = null;
-    if (decartSession) {
-      try {
-        decartSession.disconnect();
-      } catch {
-        // ignore
-      }
-    }
-    const sid = billingSessionIdRef.current;
-    billingSessionIdRef.current = null;
-    billingCreditsStartRef.current = 0;
-    decartGenerationSecondsRef.current = 0;
-    decartSecondsAtBillingStartRef.current = 0;
-    billingStartInFlightRef.current = false;
-    endBillingSession(sid);
-    stopActiveVoicePipeline();
-  };
-
-  const applyBackgroundScene = async (scene) => {
-    if (!scene?.prompt) return;
-    if (!selectedFile) {
-      setPromptApplyNote("Upload a reference photo first — scenes combine your character with the preset room.");
-      return;
-    }
-
-    setUseReferenceBackground(false);
-    setActiveBackgroundSceneId(scene.id);
-    setApplyingSceneId(scene.id);
-    setSceneTransitionActive(true);
-    setTransformationPrompt(scene.prompt);
-    setPromptApplyNote("");
-    setBackgroundUpdatedNote("");
-
-    const finishTransition = () => {
-      setApplyingSceneId("");
-      setTimeout(() => setSceneTransitionActive(false), 320);
-    };
-
-    const session = realtimeClientRef.current;
-    if (session?.isConnected?.()) {
-      setPromptApplyBusy(true);
-      try {
-        activeScenePromptRef.current = scene.prompt;
-        activeSceneUseRefBackgroundRef.current = false;
-        activeSceneImageIdRef.current = scene.id;
-        await pushDecartState(session, "", {
-          force: true,
-          rapid: true,
-          scene,
-          useSceneReference: true,
-        });
-        setBackgroundUpdatedNote("Background updated");
-        setPromptApplyNote(`${scene.label} — character + scene room applied like reference photo background.`);
-        setStatus("SCENE UPDATED // LIVE TRANSFORMATION");
-        setTimeout(() => setBackgroundUpdatedNote(""), 3200);
-      } catch (err) {
-        console.error("Failed to apply background scene:", err);
-        setPromptApplyNote(err?.message || "Could not switch scene.");
-        setActiveBackgroundSceneId("");
-        activeSceneImageIdRef.current = "";
-      } finally {
-        setPromptApplyBusy(false);
-        setTimeout(finishTransition, SCENE_APPLY_TARGET_MS);
-      }
+    let imageUrl;
+    let editingType = "subject_replacement";
+    if (activeScene) {
+      setStatus("PREPARING SCENE FOR VIDU...");
+      imageUrl = await getSceneImageUrl(activeScene);
+      editingType = "background_replacement";
     } else {
-      activeSceneImageIdRef.current = scene.id;
-      setPromptApplyNote(`${scene.label} selected — scene photo applies when you go live.`);
-      void (async () => {
-        try {
-          const client = await getDecartClientForPush();
-          await resolveSceneCompositeReference(client, scene);
-        } catch (err) {
-          console.warn("[InspireTech] Scene prewarm failed:", err);
+      setStatus("PREPARING REFERENCE FOR VIDU...");
+      const preparedFile = await prepareReferenceImageForUpload(selectedFile, { enhance: enhanceMask });
+      imageUrl = await fileToViduDataUri(preparedFile);
+      editingType = useReferenceBackground ? "background_replacement" : "subject_replacement";
+    }
+
+    if (outputVideoRef.current) {
+      outputVideoRef.current.srcObject = null;
+      outputVideoRef.current.muted = false;
+    }
+
+    setStatus("CONNECTING TO VIDU RENDERER...");
+    const controller = await startViduEditing({
+      ledgerUrl: LEDGER_URL,
+      token: normalizeAccessToken(accessToken),
+      authHeaders,
+      imageUrl,
+      editingType,
+      deviceId: selectedVideoDeviceIdRef.current || undefined,
+      audioEnabled,
+      audioDeviceId: isMobileWebStudio ? undefined : selectedAudioDeviceIdRef.current || undefined,
+      localVideo: localVideoRef.current,
+      outputVideo: outputVideoRef.current,
+      onLive: () => {
+        if (!isRunningRef.current) return;
+        transformOutputReadyRef.current = true;
+        setStatus("VIDU RENDERER LIVE — WAITING FOR EDITED STREAM…");
+        void ensureBillingForGeneration(0);
+      },
+      onLocalPreview: () => {
+        if (localStreamRef.current) {
+          localStreamRef.current.getTracks().forEach((track) => track.stop());
+          localStreamRef.current = null;
         }
-      })();
-      setTimeout(finishTransition, 480);
-    }
-  };
+        setCameraActive(false);
+      },
+      onSubscribed: () => {
+        if (!isRunningRef.current) return;
+        setStatus("VIDU LIVE — EDITING ACTIVE");
+        if (shouldUseMobileTheater()) {
+          void enterOutputTheater({ silent: true, force: true, requireStream: false });
+        }
+      },
+      onEvent: (event) => {
+        if (!isRunningRef.current) return;
+        if (event.event) console.debug("[vidu]", event.event, event);
+        if (event.event === "status" && event.message) {
+          setStatus(String(event.message).toUpperCase());
+        } else if (
+          event.event === "action_error" ||
+          event.event === "switch_error" ||
+          event.event === "fatal" ||
+          event.event === "rtc_error" ||
+          event.event === "rtc_device_error" ||
+          event.event === "local_preview_error" ||
+          event.event === "local_preview_missing" ||
+          event.event === "local_preview_warning" ||
+          event.event === "audio_device_warning"
+        ) {
+          const detail = event.message || event.code || event.error_code || "media error";
+          setStatus(`VIDU: ${String(detail)}`.toUpperCase().slice(0, 180));
+        }
+      },
+    });
 
-  const applyTransformationPrompt = async (promptOverride) => {
-    const sourcePrompt = promptOverride ?? getPromptText();
-    const session = realtimeClientRef.current;
-    const composeOptions = getPromptComposeOptions();
-    const wantsBackground =
-      Boolean(selectedFile) &&
-      (composeOptions.useReferenceBackground || hasBackgroundIntent(sourcePrompt));
-
-    if (!backgroundChangerAccess && wantsBackground) {
-      setPromptApplyNote(BACKGROUND_UPGRADE_MESSAGE);
+    if (!isRunningRef.current) {
+      await controller.hangup();
       return;
     }
-
-    if (!session?.isConnected?.()) {
-      setPromptApplyNote("Saved — this prompt will apply when you start transformation.");
-      return;
-    }
-
-    setPromptApplyBusy(true);
-    setPromptApplyNote("");
-    try {
-      activeScenePromptRef.current = sourcePrompt;
-      activeSceneUseRefBackgroundRef.current = composeOptions.useReferenceBackground;
-      const activeScene = activeSceneImageIdRef.current
-        ? findBackgroundScene(activeSceneImageIdRef.current)
-        : null;
-      if (activeScene && !composeOptions.useReferenceBackground) {
-        await pushDecartState(session, sourcePrompt, {
-          force: true,
-          scene: activeScene,
-          useSceneReference: true,
-        });
-      } else {
-        await pushDecartState(session, sourcePrompt, { force: true });
-      }
-      setPromptApplyNote("Prompt applied to the live stream.");
-      setStatus("PROMPT UPDATED // LIVE TRANSFORMATION");
-    } catch (err) {
-      console.error("Failed to apply prompt:", err);
-      setPromptApplyNote(err?.message || "Could not apply prompt.");
-    } finally {
-      setPromptApplyBusy(false);
-    }
-  };
-
-  const handleCustomPromptChange = (value) => {
-    setTransformationPrompt(value);
-    setActiveBackgroundSceneId("");
-    activeSceneImageIdRef.current = "";
-    if (promptApplyNote) setPromptApplyNote("");
-  };
-
-  const fetchDecartRealtimeCredentials = async (modelId) => {
-    try {
-      const res = await fetch(`${LEDGER_URL}/api/decart/realtime-token`, {
-        method: "POST",
-        headers: { ...authHeaders(), "Content-Type": "application/json" },
-        body: JSON.stringify({ modelId }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.status === 401) {
-        handleTokenRejected("Your access token was rejected. Please re-enter it.");
-        return null;
-      }
-      if (res.status === 403) {
-        handleTokenRejected(
-          await readRejectedMessage(
-            res,
-            "Your access has been revoked. If you think this is a mistake, message us on WhatsApp below."
-          )
-        );
-        return null;
-      }
-      if (res.status === 402) {
-        setCredits(data.credits ?? 0);
-        setStatus(
-          isTrialAccountRef.current && !allowPurchaseRef.current
-            ? "TRIAL ENDED — MESSAGE WHATSAPP TO PURCHASE"
-            : "OUT OF CREDITS — ADD MORE TO CONTINUE"
-        );
-        setShowAddCredits(true);
-        return null;
-      }
-      if (!res.ok) {
-        throw new Error(data.error || `Decart token request failed (${res.status})`);
-      }
-      return data;
-    } catch (err) {
-      const message = String(err?.message || err || "");
-      const ledgerUnreachable =
-        err instanceof TypeError ||
-        /failed to fetch|networkerror|fetch failed|load failed/i.test(message);
-      if (MY_DECART_KEY && import.meta.env.DEV && ledgerUnreachable) {
-        console.warn("[InspireTech] Ledger unreachable in dev — trying VITE_DECART_API_KEY fallback");
-        return { apiKey: MY_DECART_KEY, fallback: true };
-      }
-      throw err;
-    }
+    viduControllerRef.current = controller;
   };
 
   const startTransformation = async () => {
@@ -3884,8 +3671,8 @@ export default function App() {
     if (isRunning || startInProgressRef.current) return;
     startInProgressRef.current = true;
 
-    if (!selectedFile || !localStreamRef.current) {
-      setStatus("ERROR: CONFIGURATION INCOMPLETE");
+    if (!selectedFile) {
+      setStatus("ERROR: CONFIGURATION INCOMPLETE — UPLOAD A REFERENCE PHOTO");
       startInProgressRef.current = false;
       return;
     }
@@ -3898,6 +3685,16 @@ export default function App() {
       setStatus("WEAK NETWORK — FIX CONNECTION BEFORE STARTING");
       startInProgressRef.current = false;
       return;
+    }
+    // Prime mobile camera permission inside the tap gesture. iOS Safari is much
+    // more reliable when getUserMedia is first called from a direct user action
+    // rather than after the billing/config awaits below.
+    if (isMobileWebStudio && !mobileCameraPrimed) {
+      const primed = await primeMobileCamera();
+      if (!primed) {
+        startInProgressRef.current = false;
+        return;
+      }
     }
 
     await waitForBillingEnd();
@@ -3947,207 +3744,28 @@ export default function App() {
     trialSessionCapRef.current =
       isTrialAccountRef.current && !allowPurchaseRef.current ? TRIAL_MAX_SESSION_SECONDS : 0;
     setRunningState(true);
-    setStatus("HANDSHAKING WITH DECART WEBRTC CLUSTER...");
+    setStatus("HANDSHAKING WITH VIDU REALTIME EDITING...");
 
     try {
-      let apiKey = await ensureDecartApiKey({ forceRefresh: true });
-      if (!apiKey) {
-        setRunningState(false);
-        return;
-      }
-
-      const connectWithKey = async (key) => {
-        const client = createDecartClient({ apiKey: key });
-        const realtimeModel = getRealtimeModel();
-        const sourcePrompt = getPromptText();
-        const composeOptions = getPromptComposeOptions();
-        const pendingScene = activeBackgroundSceneId ? findBackgroundScene(activeBackgroundSceneId) : null;
-        const sceneReferenceAtStart = Boolean(
-          pendingScene && !composeOptions.useReferenceBackground && selectedFile
-        );
-        const referenceBackgroundAtStart = Boolean(composeOptions.useReferenceBackground && selectedFile);
-
-        // Scene mode: connect with composite (character + room) + same layered prompt as reference photo background.
-        const connectPrompt =
-          referenceBackgroundAtStart || sceneReferenceAtStart
-            ? composeLayeredPrompt("", true, { useReferenceBackground: true })
-            : ensureCharacterFidelity(CHARACTER_WITH_REF_PROMPT);
-
-        const voiceAllowedNow = voiceChangerAccess && voiceChangerEnabled;
-        const hasValidVoiceNow =
-          voiceAllowedNow &&
-          (voiceEngine === "realtime" ? !!rtcSelectedVoiceId : !!selectedVoiceId);
-        const referenceImagePromise = selectedFile
-          ? sceneReferenceAtStart
-            ? resolveSceneCompositeReference(client, pendingScene)
-            : resolveReferenceImage(client, selectedFile)
-          : Promise.resolve(null);
-        const voicePromise =
-          hasValidVoiceNow && voiceEngine === "realtime"
-            ? startRealtimeVoiceCapture(localStreamRef.current)
-            : hasValidVoiceNow
-            ? startVoiceChangerCapture(localStreamRef.current)
-            : Promise.resolve(null);
-
-        const [referenceImage, convertedAudioStream] = await Promise.all([
-          referenceImagePromise,
-          voicePromise,
-        ]);
-
-        let streamForDecartFinal;
-        const videoTrack = localStreamRef.current.getVideoTracks()[0];
-        if (convertedAudioStream) {
-          const convertedAudioTrack = convertedAudioStream.getAudioTracks()[0];
-          streamForDecartFinal = new MediaStream([videoTrack, convertedAudioTrack].filter(Boolean));
-        } else {
-          // Video-only to Decart — mic audio in the stream makes Lucy react to sound as motion.
-          streamForDecartFinal = new MediaStream([videoTrack].filter(Boolean));
-        }
-
-        const companionAudioStream = convertedAudioStream || localStreamRef.current;
-        if (isCompanionApp() && routeAudioToVirtualCable) {
-          await startCompanionAudioExport(companionAudioStream);
-        }
-
-        activeScenePromptRef.current = sourcePrompt;
-        activeSceneUseRefBackgroundRef.current = composeOptions.useReferenceBackground;
-        decartSetGuardRef.current = { inFlight: false, lastKey: "", lastAt: 0, reconnectAt: 0 };
-
-        const useEnhanceAtConnect = Boolean(selectedFile) || getDecartEnhance(sourcePrompt);
-
-        console.info("[InspireTech] Decart connect →", {
-          connectPrompt: connectPrompt.slice(0, 160) + (connectPrompt.length > 160 ? "…" : ""),
-          enhance: useEnhanceAtConnect,
-          hasReference: Boolean(selectedFile),
-          referenceBackgroundAtStart,
-          sceneReferenceAtStart,
-          sceneId: pendingScene?.id,
-          strategy: referenceBackgroundAtStart
-            ? "reference photo background (character + environment from photo)"
-            : sceneReferenceAtStart
-            ? "scene composite (character photo + room JPG) as reference"
-            : "character reference only",
-        });
-
-        // Cap Decart metering: timeout must not burn through the WebRTC handshake.
-        // Ceiling covers a hung connect(); first-frame window arms after connect returns.
-        const connectAttempt = ++connectAttemptRef.current;
-        const armTransformTimeout = (ms, label) => {
-          clearBillingOpenFallback();
-          billingOpenFallbackRef.current = setTimeout(() => {
-            if (connectAttemptRef.current !== connectAttempt) return;
-            if (!isRunningRef.current || transformOutputReadyRef.current) return;
-            console.warn(`[InspireTech] ${label} — disconnecting Decart (no user billing)`);
-            setStatus("CONNECT TIMEOUT — NO TRANSFORM VIDEO");
-            stopTransformation();
-          }, ms);
-        };
-
-        armTransformTimeout(
-          isCompanionApp() ? TRANSFORM_HANDSHAKE_CEILING_DESKTOP_MS : TRANSFORM_HANDSHAKE_CEILING_MS,
-          "Decart handshake ceiling reached"
-        );
-
-        const session = await client.realtime.connect(streamForDecartFinal, {
-          model: realtimeModel,
-          mirror: resolveDecartMirrorMode(streamForDecartFinal),
-          resolution: getOutputQualityConfig(outputQuality).resolution,
-          preferredVideoCodec: "h264",
-          onRemoteStream: (remoteStream) => {
-            const video = outputVideoRef.current;
-            if (!video) return;
-            video.srcObject = remoteStream;
-            video.muted = false;
-            const requestedResolution = getOutputQualityConfig(outputQuality).resolution;
-            const markTransformReady = () => {
-              if (!isRunningRef.current || video.videoWidth <= 0) return;
-              if (!transformOutputReadyRef.current) {
-                transformOutputReadyRef.current = true;
-                clearBillingOpenFallback();
-                console.info(
-                  `[InspireTech] Output stream ${video.videoWidth}x${video.videoHeight} (requested ${requestedResolution})`
-                );
-                void ensureBillingForGeneration(decartGenerationSecondsRef.current || 0);
-              }
-            };
-            video.addEventListener("loadedmetadata", markTransformReady);
-            video.addEventListener("playing", markTransformReady);
-            void video.play().then(markTransformReady).catch(() => {});
-            if (shouldUseMobileTheater()) {
-              requestAnimationFrame(() => {
-                void enterOutputTheater({ silent: true, force: true, requireStream: false });
-              });
-            }
-          },
-          initialState: {
-            prompt: {
-              text: connectPrompt,
-              enhance: useEnhanceAtConnect,
-            },
-            ...(referenceImage ? { image: referenceImage } : {}),
-            passthrough: false,
-          },
-        });
-
-        // Timed out or stopped while connect() was in flight — drop session so Decart stops.
-        if (!isRunningRef.current || connectAttemptRef.current !== connectAttempt) {
-          try {
-            session.disconnect();
-          } catch {
-            // ignore
-          }
-          return;
-        }
-
-        // Handshake done — give the first transformed frame its own window.
-        if (!transformOutputReadyRef.current) {
-          armTransformTimeout(
-            isCompanionApp() ? TRANSFORM_CONNECT_TIMEOUT_DESKTOP_MS : TRANSFORM_CONNECT_TIMEOUT_MS,
-            "Transform video never arrived after handshake"
-          );
-        }
-
-        wireDecartSession(session);
-        realtimeClientRef.current = session;
-
-        // initialState already has prompt + reference — skip post-connect set() (it delayed first frames).
-        if (referenceBackgroundAtStart) {
-          activeSceneUseRefBackgroundRef.current = true;
-        } else if (sceneReferenceAtStart && pendingScene) {
-          activeSceneImageIdRef.current = pendingScene.id;
-        }
-
-        if (shouldUseMobileTheater()) {
-          void enterOutputTheater({ silent: true, force: true, requireStream: false });
-        }
-      };
-
-      try {
-        await connectWithKey(apiKey);
-      } catch (firstErr) {
-        const msg = String(firstErr?.message || firstErr || "");
-        const invalidKey = /invalid.?api.?key|INVALID_API_KEY|unauthorized|401/i.test(msg);
-        if (!invalidKey) throw firstErr;
-        console.warn("[InspireTech] Decart rejected API key — minting a fresh token and retrying once");
-        clearDecartApiKeyCache();
-        apiKey = await ensureDecartApiKey({ forceRefresh: true });
-        if (!apiKey) throw firstErr;
-        await connectWithKey(apiKey);
-      }
-    } catch (connectErr) {
-      console.error(connectErr);
+      await startViduSession();
+    } catch (viduErr) {
+      console.error(viduErr);
       const sid = billingSessionIdRef.current;
       billingSessionIdRef.current = null;
       clearClockTimer();
       clearHeartbeat();
       clearBillingOpenFallback();
       if (sid) void endBillingSession(sid);
-      const msg = String(connectErr?.message || connectErr || "");
-      if (/invalid.?api.?key|INVALID_API_KEY/i.test(msg)) {
-        setStatus("DECART KEY REJECTED — CHECK LEDGER DECART_API_KEY / RETRY");
-      } else {
-        setStatus(`HANDSHAKE REJECTED: ${connectErr.message}`);
+      const pending = viduControllerRef.current;
+      viduControllerRef.current = null;
+      if (pending) {
+        try {
+          await pending.hangup();
+        } catch {
+          // ignore
+        }
       }
+      setStatus(`VIDU ERROR: ${viduErr?.message || "could not start"}`);
       setRunningState(false);
       stopActiveVoicePipeline();
     } finally {
@@ -4179,18 +3797,14 @@ export default function App() {
   };
 
   const stopTransformation = () => {
-    activeScenePromptRef.current = null;
-    activeSceneUseRefBackgroundRef.current = false;
-    activeSceneImageIdRef.current = "";
-    decartSetGuardRef.current = { inFlight: false, lastKey: "", lastAt: 0, reconnectAt: 0 };
+    const viduController = viduControllerRef.current;
+    viduControllerRef.current = null;
+    if (viduController) {
+      void viduController.hangup();
+    }
     clearBillingOpenFallback();
     transformOutputReadyRef.current = false;
     connectAttemptRef.current += 1;
-    const session = realtimeClientRef.current;
-    realtimeClientRef.current = null;
-    if (session) {
-      session.disconnect();
-    }
     if (fpsIntervalRef.current) clearInterval(fpsIntervalRef.current);
     clearClockTimer();
     clearHeartbeat();
@@ -4217,18 +3831,14 @@ export default function App() {
       exitMobileTheater().catch(() => {});
     }
     if (outputVideoRef.current) outputVideoRef.current.srcObject = null;
+    if (localVideoRef.current) localVideoRef.current.srcObject = null;
   };
   stopTransformationRef.current = stopTransformation;
 
-  // Kill orphan Decart/billing sessions if UI thinks we're idle (prevents silent API drain).
+  // Kill orphan billing sessions if UI thinks we're idle (prevents silent credit drain).
   useEffect(() => {
     if (!sessionReady) return undefined;
     const guard = setInterval(() => {
-      if (realtimeClientRef.current && !isRunningRef.current) {
-        console.warn("[InspireTech] Orphan Decart session detected — forcing stop");
-        stopTransformationRef.current();
-        return;
-      }
       if (billingSessionIdRef.current && !isRunningRef.current) {
         console.warn("[InspireTech] Orphan billing session detected — forcing stop");
         stopTransformationRef.current();
@@ -4237,158 +3847,17 @@ export default function App() {
     return () => clearInterval(guard);
   }, [sessionReady]);
 
-  // Desktop shell: disconnect Decart when the user closes the Electron window.
+  // Desktop shell: disconnect Vidu when the user closes the Electron window.
   useEffect(() => {
     const companion = window.inspiretechCompanion;
     if (!companion?.onForceTeardown) return undefined;
     return companion.onForceTeardown(() => {
-      if (isRunningRef.current || realtimeClientRef.current || billingSessionIdRef.current) {
+      if (isRunningRef.current || billingSessionIdRef.current) {
         stopTransformationRef.current();
       }
     });
   }, []);
 
-  const renderVoiceChangerPanel = () => (
-    <div style={styles.sectionCard} className="itc-card itc-section-card">
-      <div className="itc-studio-card-title">
-        <span>🎙️</span> Voice changer
-      </div>
-      {!voiceChangerAccess ? (
-        <div className="itc-premium-locked-copy">
-          <p>{VOICE_UPGRADE_MESSAGE}</p>
-          <button type="button" className="itc-btn itc-btn-secondary" onClick={scrollToCreditsSection}>
-            View plans — 1,000+ credits
-          </button>
-        </div>
-      ) : (
-        <>
-          <div style={styles.parameterRow} className="itc-parameter-row">
-            <label className="itc-studio-label" style={styles.paramLabel}>Enable voice changer</label>
-            <input
-              type="checkbox"
-              checked={voiceChangerEnabled}
-              onChange={(e) => setVoiceChangerEnabled(e.target.checked)}
-              disabled={isRunning}
-              style={styles.paramCheckbox}
-              className="itc-checkbox"
-            />
-          </div>
-          {voiceChangerEnabled && (
-            <>
-              <div style={styles.voiceSelectGroup}>
-                <label className="itc-studio-label" style={styles.paramLabel}>Engine</label>
-                <select
-                  value={voiceEngine}
-                  onChange={(e) => setVoiceEngine(e.target.value)}
-                  disabled={isRunning}
-                  style={styles.voiceSelect}
-                  className="itc-select"
-                >
-                  <option value="elevenlabs">ElevenLabs (chunk-based, ~{VOICE_CHUNK_MS / 1000}s delay)</option>
-                  <option value="realtime">Real-Time (voice-rt-server, continuous)</option>
-                </select>
-              </div>
-
-              {voiceEngine === "elevenlabs" ? (
-                <div style={styles.voiceSelectGroup}>
-                  <label className="itc-studio-label" style={styles.paramLabel}>Target voice</label>
-                  <div style={styles.voiceSelectRow}>
-                    <select
-                      value={selectedVoiceId}
-                      onChange={(e) => {
-                        setSelectedVoiceId(e.target.value);
-                        setVoicePreviewError("");
-                      }}
-                      disabled={isRunning || voices.length === 0}
-                      style={styles.voiceSelect}
-                      className="itc-select"
-                    >
-                      {voices.length === 0 && (
-                        <option value="">{voicesLoading ? "Loading voices..." : "No voices available"}</option>
-                      )}
-                      {voices.map((v) => (
-                        <option key={v.voice_id} value={v.voice_id}>{v.name}</option>
-                      ))}
-                    </select>
-                    <button
-                      type="button"
-                      style={styles.voicePreviewBtn}
-                      className="itc-btn itc-btn-secondary"
-                      onClick={playVoicePreview}
-                      disabled={isRunning || !selectedVoiceId || voicePreviewLoading}
-                      title="Play a sample of this voice"
-                    >
-                      {voicePreviewLoading ? "…" : "▶ Preview"}
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div style={styles.voiceSelectGroup}>
-                  <label className="itc-studio-label" style={styles.paramLabel}>Target voice</label>
-                  <div style={styles.voiceSelectRow}>
-                    <select
-                      value={rtcSelectedVoiceId}
-                      onChange={(e) => {
-                        setRtcSelectedVoiceId(e.target.value);
-                        setVoicePreviewError("");
-                      }}
-                      disabled={isRunning || rtcVoices.length === 0}
-                      style={styles.voiceSelect}
-                      className="itc-select"
-                    >
-                      {rtcVoices.length === 0 && (
-                        <option value="">{rtcVoicesLoading ? "Loading voices..." : "No voices available"}</option>
-                      )}
-                      {rtcVoices.map((v) => (
-                        <option key={v.voice_id} value={v.voice_id}>
-                          {v.name}{v.pitch_lvl ? ` (+${v.pitch_lvl} pitch)` : ""}
-                        </option>
-                      ))}
-                    </select>
-                    <button
-                      type="button"
-                      style={styles.voicePreviewBtn}
-                      className="itc-btn itc-btn-secondary"
-                      onClick={playVoicePreview}
-                      disabled={
-                        isRunning ||
-                        !rtcSelectedVoiceId ||
-                        voicePreviewLoading ||
-                        !rtcVoices.find((v) => v.voice_id === rtcSelectedVoiceId)?.has_preview
-                      }
-                      title={
-                        rtcVoices.find((v) => v.voice_id === rtcSelectedVoiceId)?.has_preview
-                          ? "Play a sample of this RVC model"
-                          : "Add preview.wav or preview_in.wav on the pod to enable preview"
-                      }
-                    >
-                      {voicePreviewLoading ? "…" : "▶ Preview"}
-                    </button>
-                  </div>
-                </div>
-              )}
-            </>
-          )}
-          {voiceChangerEnabled && voiceEngine === "elevenlabs" && voiceLoadError && (
-            <div style={styles.ledgerErrorNote}>{voiceLoadError}</div>
-          )}
-          {voiceChangerEnabled && voiceEngine === "realtime" && rtcLoadError && (
-            <div style={styles.ledgerErrorNote}>{rtcLoadError}</div>
-          )}
-          {voiceChangerEnabled && voicePreviewError && (
-            <div style={styles.ledgerErrorNote}>{voicePreviewError}</div>
-          )}
-          <div style={styles.paramsLockedNote} className="itc-params-locked-note">
-            {isRunning
-              ? "Locked while live — changes apply on next deploy"
-              : voiceEngine === "elevenlabs"
-              ? `Converts your voice in ~${VOICE_CHUNK_MS / 1000}s clips — speak clearly at the mic. Audio plays through the output video, same as without voice changer.`
-              : "Real-time RVC via voice-rt-server (RunPod). Audio plays through the output video. Fan noise is gated before sending to the GPU."}
-          </div>
-        </>
-      )}
-    </div>
-  );
 
   const connectionStatusLabel = formatStatusDisplay(status);
   const isLiveStatus =
@@ -4396,194 +3865,6 @@ export default function App() {
     status === "PROMPT UPDATED // LIVE TRANSFORM" ||
     status === "SCENE UPDATED // LIVE TRANSFORM";
 
-  const renderPromptDock = () => {
-    if (!backgroundChangerAccess) {
-      return (
-        <div className="itc-prompt-dock itc-premium-locked">
-          <div className="itc-prompt-dock-header">
-            <div>
-              <h3 className="itc-prompt-dock-title">Scene library (premium)</h3>
-              <p className="itc-prompt-dock-subtitle">{BACKGROUND_UPGRADE_MESSAGE}</p>
-            </div>
-          </div>
-          <button type="button" className="itc-btn itc-btn-secondary" onClick={scrollToCreditsSection}>
-            View plans — 2,000+ credits
-          </button>
-        </div>
-      );
-    }
-
-    const refBackgroundActive = useReferenceBackground && Boolean(selectedFile);
-    const sceneSubtitle = refBackgroundActive
-      ? "Your reference photo drives both character and room."
-      : isMobileLayout
-        ? "Tap a scene — merges your character photo with the preset room (same as reference background)."
-        : "Pick a scene — your character photo is placed into the room JPG and sent like a reference photo background.";
-
-    const handleReferenceBackgroundToggle = (enabled) => {
-      setUseReferenceBackground(enabled);
-      setActiveBackgroundSceneId("");
-      activeSceneImageIdRef.current = "";
-      setPromptApplyNote("");
-      if (isRunning) {
-        void applyTransformationPrompt();
-      }
-    };
-
-    return (
-      <div className="itc-prompt-dock itc-scene-dock itc-glass-dock">
-        <div className="itc-scene-dock-toolbar">
-          <div className="itc-scene-dock-toolbar-main">
-            <div className="itc-scene-dock-badge-row">
-              <h3 className="itc-prompt-dock-title">
-                {refBackgroundActive ? "Reference scene mode" : "Scene library"}
-              </h3>
-              {!refBackgroundActive && (
-                <span className="itc-scene-dock-badge">Instant swap</span>
-              )}
-            </div>
-            <p className="itc-prompt-dock-subtitle">{sceneSubtitle}</p>
-          </div>
-          <div className={`itc-scene-dock-status-pill itc-glass-pill${isLiveStatus ? " is-live" : ""}`}>
-            <span className="itc-companion-pill-icon" aria-hidden="true">{isLiveStatus ? "●" : isRunning ? "◐" : "○"}</span>
-            <span>{connectionStatusLabel}</span>
-          </div>
-        </div>
-        <div className="itc-prompt-dock-toggles itc-scene-dock-toggles">
-            <label className="itc-prompt-enhance-toggle" title={selectedFile ? undefined : "Upload a reference photo first"}>
-              <input
-                type="checkbox"
-                checked={refBackgroundActive}
-                onChange={(e) => handleReferenceBackgroundToggle(e.target.checked)}
-                disabled={promptApplyBusy || !selectedFile}
-                className="itc-checkbox"
-              />
-              <span>Use reference photo background</span>
-            </label>
-            {!refBackgroundActive && (
-              <label className="itc-prompt-enhance-toggle">
-                <input
-                  type="checkbox"
-                  checked={enhanceMask}
-                  onChange={(e) => setEnhanceMask(e.target.checked)}
-                  disabled={promptApplyBusy}
-                  className="itc-checkbox"
-                />
-                <span>Enhance output (recommended)</span>
-              </label>
-            )}
-          </div>
-
-        {refBackgroundActive ? (
-          <div className="itc-prompt-ref-scene-panel">
-            {imagePreview ? (
-              <img src={imagePreview} alt="" className="itc-prompt-ref-scene-thumb" />
-            ) : null}
-            <div className="itc-prompt-ref-scene-copy">
-              <p>
-                Lucy matches the <strong>environment in your photo</strong> and swaps your character — fully enhanced,
-                no extra steps. Your webcam room is replaced edge to edge.
-              </p>
-              <p className="itc-prompt-ref-scene-hint">
-                For a curated scene (presidential suite, hotel, etc.), turn off this option and pick from the gallery.
-              </p>
-            </div>
-          </div>
-        ) : (
-          <>
-            <div className={`itc-scene-gallery${isRunning ? " itc-scene-gallery-live" : ""}${proStudioShell ? " itc-scene-gallery-pro" : ""}`} role="list" aria-label="Background scene presets">
-              {BACKGROUND_SCENES.map((scene) => {
-                const isActive = activeBackgroundSceneId === scene.id;
-                const isApplying = applyingSceneId === scene.id;
-                return (
-                  <button
-                    key={scene.id}
-                    type="button"
-                    role="listitem"
-                    className={`itc-scene-card${isActive ? " is-active" : ""}${isApplying ? " is-applying" : ""}`}
-                    onClick={() => void applyBackgroundScene(scene)}
-                    disabled={promptApplyBusy && !isApplying}
-                    aria-pressed={isActive}
-                    title={scene.tagline}
-                  >
-                    <span className="itc-scene-card-media">
-                      <img src={scene.image} alt="" className="itc-scene-card-image" loading="lazy" decoding="async" />
-                      <span className="itc-scene-card-shimmer" aria-hidden="true" />
-                      {isActive && !isApplying && (
-                        <span className="itc-scene-card-check" aria-hidden="true">✓</span>
-                      )}
-                    </span>
-                    <span className="itc-scene-card-body">
-                      <span className="itc-scene-card-label">{scene.label}</span>
-                      {scene.category && (
-                        <span className="itc-scene-card-category">{scene.category}</span>
-                      )}
-                    </span>
-                    {isApplying && (
-                      <span className="itc-scene-card-status" aria-live="polite">
-                        Applying…
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-            {backgroundUpdatedNote && (
-              <div className="itc-background-updated-toast" role="status">
-                {backgroundUpdatedNote}
-              </div>
-            )}
-
-            <div className="itc-scene-custom-wrap">
-              <button
-                type="button"
-                className="itc-scene-custom-toggle"
-                onClick={() => setShowCustomPrompt((open) => !open)}
-                aria-expanded={showCustomPrompt}
-              >
-                {showCustomPrompt ? "Hide custom prompt" : "Write your own background prompt"}
-              </button>
-              {showCustomPrompt && (
-                <div className="itc-scene-custom-panel">
-                  <textarea
-                    className="itc-prompt-input"
-                    value={transformationPrompt}
-                    onChange={(e) => handleCustomPromptChange(e.target.value)}
-                    rows={2}
-                    placeholder="Describe a custom background, e.g. Change the background to a rooftop lounge at dusk…"
-                    onKeyDown={(e) => {
-                      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-                        e.preventDefault();
-                        void applyTransformationPrompt();
-                      }
-                    }}
-                  />
-                </div>
-              )}
-            </div>
-          </>
-        )}
-
-        <div className="itc-prompt-actions">
-          {(showCustomPrompt && !refBackgroundActive) || (refBackgroundActive && isRunning) ? (
-            <button
-              type="button"
-              className="itc-btn itc-btn-primary"
-              onClick={() => void applyTransformationPrompt()}
-              disabled={promptApplyBusy}
-            >
-              {promptApplyBusy ? "Applying…" : isRunning ? "Apply to live stream" : "Save prompt"}
-            </button>
-          ) : null}
-          {promptApplyNote && <span className="itc-prompt-note">{promptApplyNote}</span>}
-        </div>
-      </div>
-    );
-  };
-
-  const showPromptBelowOutput =
-    !isMobileWebStudio && !isMobileLayout && (!proStudioShell || companionNavSection === "studio");
-  const showPromptInSidebar = isMobileLayout && isRunning && !isMobileWebStudio;
 
   const purchaseCredits = (creditAmount) => {
     if (!allowPurchase) {
@@ -4803,6 +4084,365 @@ export default function App() {
     </header>
   );
 
+  const renderDevicesPanel = () => (
+          <div className={`${studioPanelSectionClass("devices")} itc-sidebar-section itc-sidebar-section-devices`}>
+          <div style={styles.sectionCard} className="itc-card itc-section-card">
+            {isMobileWebStudio ? (
+              <>
+                <div className="itc-studio-card-title">Setup</div>
+                <div className="itc-mobile-setup">
+                  <button
+                    type="button"
+                    className="itc-mobile-ref-picker"
+                    onClick={() => fileInputRef.current?.click()}
+                    disabled={isRunning}
+                  >
+                    {imagePreview ? (
+                      <img src={imagePreview} alt="" className="itc-mobile-ref-thumb" />
+                    ) : (
+                      <span className="itc-mobile-ref-empty">Tap to choose reference photo</span>
+                    )}
+                  </button>
+                  <input type="file" ref={fileInputRef} accept="image/*" style={{ display: "none" }} onChange={(e) => handleFileChange(e.target.files?.[0])} />
+                  <button
+                    type="button"
+                    className="itc-btn itc-btn-primary itc-mobile-setup-btn"
+                    onClick={() => void primeMobileCamera()}
+                    disabled={isRunning}
+                  >
+                    {mobileCameraPrimed ? "Camera ready" : "Enable camera"}
+                  </button>
+                  <label className="itc-mobile-mic-toggle">
+                    <input
+                      type="checkbox"
+                      checked={mobileMicEnabled}
+                      onChange={(e) => void handleMobileMicEnabledChange(e.target.checked)}
+                      disabled={isRunning}
+                      className="itc-checkbox"
+                    />
+                    <span>Use microphone</span>
+                  </label>
+                  {!mobileMicEnabled && (
+                    <p className="itc-mobile-setup-hint">Mic off — video-only live stream.</p>
+                  )}
+                  {backgroundChangerAccess && (
+                    <div className="itc-mobile-bg">
+                      <div className="itc-mobile-bg-head">
+                        <span className="itc-studio-label">Background</span>
+                        <span className={`itc-mobile-bg-status${isRunning ? " is-live" : ""}`}>
+                          {isRunning ? "Live" : "Standby"}
+                        </span>
+                      </div>
+                      <div className="itc-mobile-bg-row">
+                        <button
+                          type="button"
+                          className={`itc-mobile-bg-card${!activeBackgroundSceneId && !useReferenceBackground ? " is-active" : ""}${applyingSceneId === "subject_replacement" ? " is-applying" : ""}`}
+                          onClick={() => void selectCharacterMode()}
+                          disabled={Boolean(applyingSceneId) || !selectedFile}
+                        >
+                          {imagePreview ? (
+                            <img src={imagePreview} alt="" className="itc-mobile-bg-thumb" />
+                          ) : (
+                            <span className="itc-mobile-bg-thumb itc-mobile-bg-placeholder">CHAR</span>
+                          )}
+                          <span>Character</span>
+                        </button>
+                        {BACKGROUND_SCENES.map((scene) => {
+                          const isActive = activeBackgroundSceneId === scene.id;
+                          const isApplying = applyingSceneId === scene.id;
+                          return (
+                            <button
+                              key={scene.id}
+                              type="button"
+                              className={`itc-mobile-bg-card${isActive ? " is-active" : ""}${isApplying ? " is-applying" : ""}`}
+                              onClick={() => void selectBackgroundScene(scene)}
+                              disabled={Boolean(applyingSceneId)}
+                              title={scene.prompt}
+                            >
+                              <img src={scene.image} alt="" loading="lazy" className="itc-mobile-bg-thumb" />
+                              <span>{scene.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <div className="itc-mobile-bg-toggles">
+                        <label className="itc-mobile-mic-toggle">
+                          <input
+                            type="checkbox"
+                            checked={enhanceMask}
+                            onChange={(e) => setEnhanceMask(e.target.checked)}
+                            className="itc-checkbox"
+                          />
+                          <span>Enhance reference</span>
+                        </label>
+                        <label className="itc-mobile-mic-toggle">
+                          <input
+                            type="checkbox"
+                            checked={useReferenceBackground}
+                            onChange={(e) => void handleReferenceBackgroundToggle(e.target.checked)}
+                            disabled={!selectedFile}
+                            className="itc-checkbox"
+                          />
+                          <span>Reference as background</span>
+                        </label>
+                      </div>
+                      {backgroundUpdatedNote && (
+                        <p className="itc-mobile-setup-hint">{backgroundUpdatedNote}</p>
+                      )}
+                    </div>
+                  )}
+                  <div className="itc-mobile-quality-row">
+                    <label className="itc-studio-label" htmlFor="itc-output-quality-mobile">
+                      Output quality
+                    </label>
+                    <select
+                      id="itc-output-quality-mobile"
+                      className="itc-select itc-quality-select"
+                      value={outputQuality}
+                      onChange={(e) => setOutputQuality(e.target.value)}
+                      disabled={isRunning}
+                    >
+                      {OUTPUT_QUALITY_OPTIONS.map((option) => (
+                        <option key={option.id} value={option.id}>
+                          {option.resolution} — {option.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  {!mobileCameraPrimed && (
+                    <p className="itc-mobile-setup-hint">Allow camera access when your browser asks.</p>
+                  )}
+                  {networkChecked && !isRunning && (
+                    <p
+                      className={`itc-mobile-setup-hint itc-network-hint${
+                        weakNetwork ? " is-poor" : networkQuality.level === NETWORK_QUALITY.FAIR ? " is-fair" : ""
+                      }`}
+                    >
+                      {networkQuality.message}
+                    </p>
+                  )}
+                </div>
+              </>
+            ) : (
+              <>
+            <div className="itc-studio-card-title">
+              <span>⚙️</span> Camera & inputs
+            </div>
+            <div className="itc-devices-fields">
+              <div style={styles.voiceSelectGroup} className="itc-device-field itc-device-field-video">
+                <label className="itc-studio-label" style={styles.paramLabel}>Video input</label>
+                <div className="itc-device-video-row">
+                  <select
+                    value={selectedVideoDeviceId}
+                    onChange={(e) => handleVideoDeviceChange(e.target.value)}
+                    disabled={isRunning}
+                    style={styles.voiceSelect}
+                    className="itc-select"
+                  >
+                    <option value="">
+                      {videoDevices.length === 0 ? "Default camera (allow access to list devices)" : "Default camera"}
+                    </option>
+                    {videoDevices.map((device, index) => (
+                      <option key={device.deviceId || `camera-${index}`} value={device.deviceId}>
+                        {device.label || `Camera ${index + 1}`}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    style={styles.primaryButton}
+                    className="itc-btn itc-btn-primary itc-device-start"
+                    onClick={() => startCamera()}
+                    disabled={isRunning}
+                  >
+                    {cameraActive ? "Restart Camera" : "Start Camera"}
+                  </button>
+                </div>
+              </div>
+              <div style={styles.voiceSelectGroup} className="itc-device-field">
+                <label className="itc-studio-label" style={styles.paramLabel}>Microphone input</label>
+                <select
+                  value={selectedAudioDeviceId}
+                  onChange={(e) => handleAudioDeviceChange(e.target.value)}
+                  disabled={isRunning}
+                  style={styles.voiceSelect}
+                  className="itc-select"
+                >
+                  <option value="">
+                    {audioDevices.length === 0 ? "Default microphone" : "Default microphone"}
+                  </option>
+                  {audioDevices.map((device, index) => (
+                    <option key={device.deviceId || `mic-${index}`} value={device.deviceId}>
+                      {device.label || `Microphone ${index + 1}`}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div style={styles.voiceSelectGroup} className="itc-device-field itc-output-quality-field">
+                <label className="itc-studio-label" style={styles.paramLabel} htmlFor="itc-output-quality-sidebar">
+                  Output quality
+                </label>
+                <select
+                  id="itc-output-quality-sidebar"
+                  className="itc-select itc-quality-select"
+                  value={outputQuality}
+                  onChange={(e) => setOutputQuality(e.target.value)}
+                  disabled={isRunning}
+                  title={isRunning ? "Stop the stream to change quality" : "Choose output resolution before going live"}
+                >
+                  {OUTPUT_QUALITY_OPTIONS.map((option) => (
+                    <option key={option.id} value={option.id}>
+                      {option.resolution} — {option.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+            {typeof window !== "undefined" && window.inspiretechCompanion && (
+              <div style={styles.parameterRow} className="itc-parameter-row">
+                <label className="itc-studio-label" style={styles.paramLabel}>
+                  Route audio to VB-CABLE
+                </label>
+                <input
+                  type="checkbox"
+                  checked={routeAudioToVirtualCable}
+                  onChange={(e) => handleRouteVirtualAudioChange(e.target.checked)}
+                  disabled={isRunning}
+                  style={styles.paramCheckbox}
+                  className="itc-checkbox"
+                />
+              </div>
+            )}
+            <div style={styles.paramsLockedNote} className="itc-devices-note">
+              {isRunning
+                ? "Camera locked while live — stop transformation to switch"
+                : weakNetwork
+                ? networkQuality.message
+                : "Vidu captures the camera itself — pick a reference photo, then Start Transformation."}
+            </div>
+            {typeof window !== "undefined" && window.inspiretechCompanion && (
+              <div style={styles.compatNote} className="itc-devices-compat">
+                <strong>Calling app setup:</strong> Camera → <strong>InspireTech Camera</strong>.
+                {routeAudioToVirtualCable
+                  ? " Microphone → CABLE Output (VB-Audio Virtual Cable) when routing voice to calls."
+                  : " Use your normal physical microphone in calling apps unless you enable VB-CABLE routing above."}
+                {" "}WhatsApp Desktop cannot see InspireTech Camera — use Telegram/Discord or WhatsApp Web.
+              </div>
+            )}
+              </>
+            )}
+          </div>
+          </div>
+  );
+
+  const renderSceneRail = () => (
+    <aside className="itc-companion-panel itc-sidebar itc-sidebar-right itc-scene-rail">
+      <div className="itc-prompt-dock itc-scene-dock itc-glass-dock">
+        <div className="itc-scene-dock-toolbar">
+          <div className="itc-scene-dock-toolbar-main">
+            <p className="itc-prompt-dock-title">Backgrounds</p>
+            <p className="itc-prompt-dock-subtitle">
+              {isRunning
+                ? "Tap a scene to switch the live background."
+                : "Pick a scene to start with, or keep character swap."}
+            </p>
+          </div>
+          <span className={`itc-scene-dock-status-pill${isRunning ? " is-live" : ""}`}>
+            {isRunning ? "Live" : "Standby"}
+          </span>
+        </div>
+        <div className="itc-scene-dock-toggles">
+          <label
+            className="itc-prompt-enhance-toggle"
+            title="Uploads a higher-resolution reference for a sharper swap."
+          >
+            <input
+              type="checkbox"
+              checked={enhanceMask}
+              onChange={(e) => setEnhanceMask(e.target.checked)}
+              disabled={!backgroundChangerAccess}
+              className="itc-checkbox"
+            />
+            <span>Enhance reference</span>
+          </label>
+          <label
+            className="itc-prompt-enhance-toggle"
+            title="Replace your background with the environment from your reference photo."
+          >
+            <input
+              type="checkbox"
+              checked={useReferenceBackground}
+              onChange={(e) => void handleReferenceBackgroundToggle(e.target.checked)}
+              disabled={!backgroundChangerAccess || !selectedFile}
+              className="itc-checkbox"
+            />
+            <span>Reference as background</span>
+          </label>
+        </div>
+        <div className="itc-scene-gallery itc-scene-gallery-pro">
+          <button
+            type="button"
+            className={`itc-scene-card${!activeBackgroundSceneId && !useReferenceBackground ? " is-active" : ""}${applyingSceneId === "subject_replacement" ? " is-applying" : ""}`}
+            onClick={() => void selectCharacterMode()}
+            disabled={!backgroundChangerAccess || Boolean(applyingSceneId) || !selectedFile}
+            title={
+              selectedFile
+                ? "Swap the live person with your reference character"
+                : "Upload a reference photo first"
+            }
+          >
+            <span className="itc-scene-card-media">
+              {imagePreview ? (
+                <img className="itc-scene-card-image" src={imagePreview} alt="" />
+              ) : (
+                <span className="itc-scene-card-image itc-scene-character-placeholder">CHAR</span>
+              )}
+              {!activeBackgroundSceneId && !useReferenceBackground && (
+                <span className="itc-scene-card-check">✓</span>
+              )}
+              {applyingSceneId === "subject_replacement" && <span className="itc-scene-card-shimmer" />}
+            </span>
+            <span className="itc-scene-card-body">
+              <span className="itc-scene-card-label">Character swap</span>
+              <span className="itc-scene-card-tagline">Use your reference photo</span>
+            </span>
+          </button>
+          {BACKGROUND_SCENES.map((scene) => {
+            const isActive = activeBackgroundSceneId === scene.id;
+            const isApplying = applyingSceneId === scene.id;
+            return (
+              <button
+                key={scene.id}
+                type="button"
+                className={`itc-scene-card${isActive ? " is-active" : ""}${isApplying ? " is-applying" : ""}`}
+                onClick={() => void selectBackgroundScene(scene)}
+                disabled={!backgroundChangerAccess || Boolean(applyingSceneId)}
+                title={scene.prompt}
+              >
+                <span className="itc-scene-card-media">
+                  <img className="itc-scene-card-image" src={scene.image} alt="" loading="lazy" />
+                  {isActive && <span className="itc-scene-card-check">✓</span>}
+                  {isApplying && <span className="itc-scene-card-shimmer" />}
+                </span>
+                <span className="itc-scene-card-body">
+                  <span className="itc-scene-card-label">{scene.label}</span>
+                  <span className="itc-scene-card-tagline">{scene.tagline}</span>
+                </span>
+              </button>
+            );
+          })}
+        </div>
+        {!backgroundChangerAccess && (
+          <p className="itc-prompt-dock-subtitle" style={{ marginTop: 10 }}>
+            Background changes are not included in your current plan.
+          </p>
+        )}
+        {backgroundUpdatedNote && (
+          <div className="itc-background-updated-toast">{backgroundUpdatedNote}</div>
+        )}
+      </div>
+    </aside>
+  );
+
   // No access token yet — show sign-in gate (landing page lives at /).
   if (!accessToken || !sessionReady) {
     const verifyingSaved = Boolean(accessToken && !sessionReady);
@@ -4913,172 +4553,7 @@ export default function App() {
           className={proStudioShell ? "itc-companion-panel itc-sidebar" : "itc-sidebar"}
         >
 
-          <div className={`${studioPanelSectionClass("devices")} itc-sidebar-section itc-sidebar-section-devices`}>
-          <div style={styles.sectionCard} className="itc-card itc-section-card">
-            {isMobileWebStudio ? (
-              <>
-                <div className="itc-studio-card-title">Setup</div>
-                <div className="itc-mobile-setup">
-                  <button
-                    type="button"
-                    className="itc-mobile-ref-picker"
-                    onClick={() => fileInputRef.current?.click()}
-                    disabled={isRunning}
-                  >
-                    {imagePreview ? (
-                      <img src={imagePreview} alt="" className="itc-mobile-ref-thumb" />
-                    ) : (
-                      <span className="itc-mobile-ref-empty">Tap to choose reference photo</span>
-                    )}
-                  </button>
-                  <input type="file" ref={fileInputRef} accept="image/*" style={{ display: "none" }} onChange={(e) => handleFileChange(e.target.files?.[0])} />
-                  <button
-                    type="button"
-                    className="itc-btn itc-btn-primary itc-mobile-setup-btn"
-                    onClick={() => startCamera()}
-                    disabled={isRunning}
-                  >
-                    {cameraActive ? "Camera on" : "Turn on camera"}
-                  </button>
-                  <label className="itc-mobile-mic-toggle">
-                    <input
-                      type="checkbox"
-                      checked={mobileMicEnabled}
-                      onChange={(e) => void handleMobileMicEnabledChange(e.target.checked)}
-                      disabled={isRunning}
-                      className="itc-checkbox"
-                    />
-                    <span>Use microphone</span>
-                  </label>
-                  {!mobileMicEnabled && (
-                    <p className="itc-mobile-setup-hint">Mic off — video-only live stream.</p>
-                  )}
-                  <div className="itc-mobile-quality-row">
-                    <label className="itc-studio-label" htmlFor="itc-output-quality-mobile">
-                      Output quality
-                    </label>
-                    <select
-                      id="itc-output-quality-mobile"
-                      className="itc-select itc-quality-select"
-                      value={outputQuality}
-                      onChange={(e) => setOutputQuality(e.target.value)}
-                      disabled={isRunning}
-                    >
-                      {OUTPUT_QUALITY_OPTIONS.map((option) => (
-                        <option key={option.id} value={option.id}>
-                          {option.resolution} — {option.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  {!cameraActive && (
-                    <p className="itc-mobile-setup-hint">Allow camera access when your browser asks.</p>
-                  )}
-                  {networkChecked && !isRunning && (
-                    <p
-                      className={`itc-mobile-setup-hint itc-network-hint${
-                        weakNetwork ? " is-poor" : networkQuality.level === NETWORK_QUALITY.FAIR ? " is-fair" : ""
-                      }`}
-                    >
-                      {networkQuality.message}
-                    </p>
-                  )}
-                  {!isRunning && (
-                    <div className="itc-mobile-setup-background">
-                      {renderPromptDock()}
-                    </div>
-                  )}
-                </div>
-              </>
-            ) : (
-              <>
-            <div className="itc-studio-card-title">
-              <span>⚙️</span> Camera & inputs
-            </div>
-            <div style={styles.voiceSelectGroup}>
-              <label className="itc-studio-label" style={styles.paramLabel}>Video input</label>
-              <select
-                value={selectedVideoDeviceId}
-                onChange={(e) => handleVideoDeviceChange(e.target.value)}
-                disabled={isRunning}
-                style={styles.voiceSelect}
-                className="itc-select"
-              >
-                <option value="">
-                  {videoDevices.length === 0 ? "Default camera (allow access to list devices)" : "Default camera"}
-                </option>
-                {videoDevices.map((device, index) => (
-                  <option key={device.deviceId || `camera-${index}`} value={device.deviceId}>
-                    {device.label || `Camera ${index + 1}`}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div style={styles.voiceSelectGroup}>
-              <label className="itc-studio-label" style={styles.paramLabel}>Microphone input</label>
-              <select
-                value={selectedAudioDeviceId}
-                onChange={(e) => handleAudioDeviceChange(e.target.value)}
-                disabled={isRunning}
-                style={styles.voiceSelect}
-                className="itc-select"
-              >
-                <option value="">
-                  {audioDevices.length === 0 ? "Default microphone" : "Default microphone"}
-                </option>
-                {audioDevices.map((device, index) => (
-                  <option key={device.deviceId || `mic-${index}`} value={device.deviceId}>
-                    {device.label || `Microphone ${index + 1}`}
-                  </option>
-                ))}
-              </select>
-            </div>
-            {typeof window !== "undefined" && window.inspiretechCompanion && (
-              <div style={styles.parameterRow} className="itc-parameter-row">
-                <label className="itc-studio-label" style={styles.paramLabel}>
-                  Route audio to VB-CABLE
-                </label>
-                <input
-                  type="checkbox"
-                  checked={routeAudioToVirtualCable}
-                  onChange={(e) => handleRouteVirtualAudioChange(e.target.checked)}
-                  disabled={isRunning}
-                  style={styles.paramCheckbox}
-                  className="itc-checkbox"
-                />
-              </div>
-            )}
-            <div style={styles.paramsLockedNote}>
-              {isRunning
-                ? "Camera locked while live — stop transformation to switch"
-                : weakNetwork
-                ? networkQuality.message
-                : cameraActive
-                ? "Change the dropdowns to switch camera or mic instantly."
-                : "Pick devices, then click Start Hardware Camera. Names appear after permission is granted."}
-            </div>
-            {typeof window !== "undefined" && window.inspiretechCompanion && (
-              <div style={styles.compatNote}>
-                <strong>Calling app setup:</strong> Camera → <strong>InspireTech Camera</strong>.
-                {routeAudioToVirtualCable
-                  ? " Microphone → CABLE Output (VB-Audio Virtual Cable) when routing voice to calls."
-                  : " Use your normal physical microphone in calling apps unless you enable VB-CABLE routing above."}
-                {" "}WhatsApp Desktop cannot see InspireTech Camera — use Telegram/Discord or WhatsApp Web.
-              </div>
-            )}
-            <div style={styles.buttonStack}>
-              <button style={styles.primaryButton} className="itc-btn itc-btn-primary" onClick={() => startCamera()} disabled={isRunning}>
-                {cameraActive ? "Restart Hardware Camera" : "Start Hardware Camera"}
-              </button>
-              <button style={styles.secondaryButton} className="itc-btn itc-btn-secondary" onClick={() => fileInputRef.current?.click()}>
-                Upload Reference Image
-              </button>
-              <input type="file" ref={fileInputRef} accept="image/*" style={{ display: "none" }} onChange={(e) => handleFileChange(e.target.files?.[0])} />
-            </div>
-              </>
-            )}
-          </div>
-          </div>
+          {!proStudioShell && renderDevicesPanel()}
 
           <div className={`${studioPanelSectionClass("credits")} itc-sidebar-section itc-sidebar-section-credits`}>
           <div style={styles.sectionCard} className="itc-card itc-section-card">
@@ -5135,22 +4610,50 @@ export default function App() {
           <div className={`${studioPanelSectionClass("studio")} itc-sidebar-section itc-sidebar-section-ref`}>
           <div style={styles.sectionCard} className="itc-card itc-section-card">
             <div className="itc-studio-card-title">
-              <span>🖼️</span> Reference image
+              <span>🖼️</span> Reference images
             </div>
-            <div className="itc-reference-image-box">
-              {imagePreview ? (
-                <img src={imagePreview} alt="Target Reference" />
-              ) : (
-                <div style={styles.emptyBoxPlaceholder}>No reference image yet</div>
-              )}
+            <div className="itc-reference-slots">
+              {[0, 1, 2].map((index) => {
+                const slot = referenceSlots[index];
+                const isActive = Boolean(slot?.file && selectedFile === slot.file);
+                return (
+                  <button
+                    key={index}
+                    type="button"
+                    className={`itc-reference-slot${slot ? " has-image" : ""}${isActive ? " is-active" : ""}`}
+                    onClick={() => selectReferenceSlot(index)}
+                    title={slot ? "Use this reference image" : `Upload reference image ${index + 1}`}
+                  >
+                    {slot ? (
+                      <>
+                        <img src={slot.preview} alt={`Reference ${index + 1}`} />
+                        <span className="itc-reference-slot-badge">
+                          {isActive ? "Active" : `Reference ${index + 1}`}
+                        </span>
+                        <span className="itc-reference-slot-change">Change</span>
+                      </>
+                    ) : (
+                      <span className="itc-reference-slot-empty">
+                        <span className="itc-reference-slot-plus" aria-hidden="true">+</span>
+                        <span>Upload reference {index + 1}</span>
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
             </div>
+            <input
+              type="file"
+              ref={referenceSlotInputRef}
+              accept="image/*"
+              style={{ display: "none" }}
+              onChange={(e) => {
+                const file = e.target.files?.[0];
+                if (file) handleReferenceSlotUpload(pendingReferenceSlotRef.current, file);
+                e.target.value = "";
+              }}
+            />
           </div>
-          </div>
-          )}
-
-          {!isMobileWebStudio && (
-          <div className={`${studioPanelSectionClass("voice")} itc-sidebar-section itc-sidebar-section-voice`}>
-          {renderVoiceChangerPanel()}
           </div>
           )}
 
@@ -5416,9 +4919,6 @@ export default function App() {
               </div>
             </div>
           )}
-          {showPromptInSidebar && (
-            <div className="itc-sidebar-section itc-sidebar-section-prompt">{renderPromptDock()}</div>
-          )}
         </aside>
 
         <div className={proStudioShell ? "itc-companion-stage itc-studio-stage" : "itc-studio-stage"}>
@@ -5428,28 +4928,9 @@ export default function App() {
               <h2 className="itc-canvas-title">{isMobileWebStudio ? "Live output" : "Output monitor"}</h2>
               {!isMobileWebStudio && (
                 <span className="itc-canvas-subtitle" style={styles.canvasSubtitle}>
-                  {outputQualityConfig.label} · {outputQualityConfig.subtitle} · Lucy 2.5
+                  {outputQualityConfig.label} · {outputQualityConfig.subtitle} · Vidu S2
                 </span>
               )}
-            </div>
-            <div className="itc-output-quality-wrap">
-              <label className="itc-studio-label itc-output-quality-label" htmlFor="itc-output-quality">
-                Output quality
-              </label>
-              <select
-                id="itc-output-quality"
-                className="itc-select itc-quality-select"
-                value={outputQuality}
-                onChange={(e) => setOutputQuality(e.target.value)}
-                disabled={isRunning}
-                title={isRunning ? "Stop the stream to change quality" : "Choose output resolution before going live"}
-              >
-                {OUTPUT_QUALITY_OPTIONS.map((option) => (
-                  <option key={option.id} value={option.id}>
-                    {option.resolution} — {option.label}
-                  </option>
-                ))}
-              </select>
             </div>
             <div style={styles.actionRow} className="itc-action-row itc-desktop-action-row">
               <button
@@ -5555,11 +5036,14 @@ export default function App() {
                 )}
               </div>
 
-              {showPromptBelowOutput && renderPromptDock()}
+              {proStudioShell && renderDevicesPanel()}
             </div>
           </div>
         </main>
         </div>
+
+        {proStudioShell && renderSceneRail()}
+
       </div>
 
       {mobileOutputFocus && (
@@ -5800,3 +5284,5 @@ const styles = {
   overlayText: { fontSize: "0.9375rem", fontWeight: "600", fontFamily: fd, color: c.textMuted, marginBottom: "4px" },
   overlaySubtext: { fontSize: "0.8125rem", color: c.textDim, lineHeight: 1.55, textAlign: "center", maxWidth: "320px", padding: "0 16px" },
 };
+
+

@@ -19,6 +19,20 @@ public/admin.html
 !.env.example
 ledger-backend/.env
 
+# Local database / runtime data
+ledger-backend/ledger.db
+ledger-backend/ledger.db-*
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# OS files
+desktop.ini
+Thumbs.db
+.DS_Store
+
 # Desktop app build artifacts
 aivideo-companion/release/
 aivideo-companion/release-*/
@@ -47,4 +61,3 @@ aivideo-companion/resources/drivers/vb-cable/*
 *.sw?
 
 .vercel
-.env*

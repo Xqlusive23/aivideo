@@ -1,4 +1,4 @@
-/** Curated scene presets with photoreal preview art and short Decart prompts. */
+/** Curated scene presets with photoreal preview art and short prompts. */
 export const OUTPUT_QUALITY_OPTIONS = [
   {
     id: "1080p",
@@ -46,7 +46,7 @@ export function readStoredOutputQuality() {
   return getOutputQualityConfig(stored).id;
 }
 
-/** Short scene prompts — Lucy enhance expands them; long stacks weaken/break edits. */
+/** Short scene prompts — long stacks weaken/break edits. */
 export const BACKGROUND_SCENES = [
   {
     id: "presidential-suite",

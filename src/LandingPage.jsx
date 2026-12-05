@@ -114,7 +114,7 @@ const FEATURES = [
   {
     icon: "🎭",
     title: "Live face transformation",
-    body: "Upload a reference photo and become that character in real time — powered by Decart Lucy 2.5 over WebRTC.",
+    body: "Upload a reference photo and become that character in real time with Vidu S2 live editing.",
   },
   {
     icon: "📹",
@@ -236,7 +236,7 @@ export default function LandingPage() {
           <div className="itc-landing-preview">
             <div className="itc-landing-stat">
               <span className="itc-landing-stat-label">Output</span>
-              <span className="itc-landing-stat-value violet">Lucy 2.5 realtime</span>
+              <span className="itc-landing-stat-value violet">Vidu S2 realtime</span>
             </div>
             <div className="itc-landing-stat">
               <span className="itc-landing-stat-label">Virtual camera</span>
