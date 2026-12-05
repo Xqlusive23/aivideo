@@ -4731,12 +4731,13 @@ html {
 
   .itc-companion-body-horizontal .itc-output-column > .itc-sidebar-section-devices .itc-devices-fields {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+    grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr) minmax(0, 1fr);
     gap: 10px 12px;
     align-items: end;
   }
 
   .itc-companion-body-horizontal .itc-output-column > .itc-sidebar-section-devices .itc-device-field {
+    min-width: 0;
     margin-bottom: 0;
     gap: 4px;
   }
@@ -4746,7 +4747,7 @@ html {
   }
 
   .itc-companion-body-horizontal .itc-output-column > .itc-sidebar-section-devices .itc-device-field-video {
-    grid-column: span 2;
+    grid-column: auto;
   }
 
   .itc-companion-body-horizontal .itc-output-column > .itc-sidebar-section-devices .itc-device-video-row {
