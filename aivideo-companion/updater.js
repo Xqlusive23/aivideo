@@ -160,7 +160,9 @@ async function downloadAndLaunchInstaller(info) {
 
 function registerAutoUpdaterEvents() {
   autoUpdater.autoDownload = false;
-  autoUpdater.autoInstallOnAppQuit = false;
+  // Once the in-app download finishes, apply it on the next normal quit too —
+  // otherwise users who dismiss the prompt keep running the old shell forever.
+  autoUpdater.autoInstallOnAppQuit = true;
 
   autoUpdater.on("checking-for-update", () => sendEvent("checking"));
   autoUpdater.on("update-available", (info) => {

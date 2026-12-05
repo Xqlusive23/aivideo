@@ -710,6 +710,7 @@ export default function App() {
   const billingEndInFlightRef = useRef(null);
   const billingOpenFallbackRef = useRef(null);
   const transformOutputReadyRef = useRef(false);
+  const firstFrameBillingCancelRef = useRef(null);
   const connectAttemptRef = useRef(0);
   const theaterControlsTimerRef = useRef(null);
   const creditSectionRef = useRef(null);
@@ -724,6 +725,7 @@ export default function App() {
   const nativeVideoFullscreenRef = useRef(false);
   const trialSessionCapRef = useRef(0);
   const preparedReferenceFileRef = useRef(null);
+  const referenceDataUriCacheRef = useRef({ file: null, enhance: null, promise: null });
   const stopTransformationRef = useRef(() => {});
 
   const setRunningState = (value) => {
@@ -3126,6 +3128,65 @@ export default function App() {
     }
   };
 
+  // Watch the output <video> until a real transformed frame is presented, then
+  // open the billing session. This matches the pre-Vidu behaviour: renderer
+  // warm-up, RTC join and handshake are never billed — only visible output is.
+  const armFirstFrameBilling = () => {
+    const video = outputVideoRef.current;
+    let cancelled = false;
+    let timer = null;
+    let rvfcHandle = null;
+
+    const cleanup = () => {
+      cancelled = true;
+      if (timer) {
+        clearInterval(timer);
+        timer = null;
+      }
+      if (rvfcHandle != null && video?.cancelVideoFrameCallback) {
+        try {
+          video.cancelVideoFrameCallback(rvfcHandle);
+        } catch {
+          // ignore
+        }
+      }
+      rvfcHandle = null;
+    };
+
+    const fire = () => {
+      if (cancelled) return;
+      if (!isRunningRef.current) {
+        cleanup();
+        return;
+      }
+      cleanup();
+      transformOutputReadyRef.current = true;
+      void ensureBillingForGeneration(0);
+    };
+
+    const check = () => {
+      if (cancelled) return;
+      if (!isRunningRef.current) {
+        cleanup();
+        return;
+      }
+      if (video && video.readyState >= 2 && video.videoWidth > 0 && video.currentTime > 0) {
+        fire();
+      }
+    };
+
+    if (video?.requestVideoFrameCallback) {
+      const onFrame = () => {
+        if (cancelled) return;
+        if (video.videoWidth > 0) fire();
+        else rvfcHandle = video.requestVideoFrameCallback(onFrame);
+      };
+      rvfcHandle = video.requestVideoFrameCallback(onFrame);
+    }
+    timer = setInterval(check, 200);
+    return cleanup;
+  };
+
   // The REAL billing loop — every tick asks the server "how much do I have
   // left now", and the server is the one doing the math and the deduction.
   const startHeartbeat = (sessionId) => {
@@ -3343,7 +3404,48 @@ export default function App() {
     referenceBoundToFileRef.current = null;
     referenceImageSourceRef.current = null;
     preparedReferenceFileRef.current = null;
+    referenceDataUriCacheRef.current = { file: null, enhance: null, promise: null };
   };
+
+  // Prepare + base64-encode the reference once and cache it. Start used to do
+  // this inline every time, which added seconds between clicking Start and the
+  // first edited frame. Prewarming happens as soon as a reference is chosen.
+  const getReferenceDataUri = (fileOverride) => {
+    const file = fileOverride || selectedFile;
+    const enhance = Boolean(enhanceMask);
+    if (!file) return Promise.reject(new Error("Choose a reference image first."));
+    const cache = referenceDataUriCacheRef.current;
+    if (cache.file === file && cache.enhance === enhance && cache.promise) {
+      return cache.promise;
+    }
+    const entry = {
+      file,
+      enhance,
+      promise: prepareReferenceImageForUpload(file, { enhance }).then((prepared) =>
+        fileToViduDataUri(prepared)
+      ),
+    };
+    referenceDataUriCacheRef.current = entry;
+    entry.promise.catch(() => {
+      if (referenceDataUriCacheRef.current === entry) {
+        referenceDataUriCacheRef.current = { file: null, enhance: null, promise: null };
+      }
+    });
+    return entry.promise;
+  };
+
+  useEffect(() => {
+    if (!selectedFile) return undefined;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      if (!cancelled) getReferenceDataUri(selectedFile).catch(() => {});
+    }, 250);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedFile, enhanceMask]);
 
   const referenceCacheMatchesCurrentFile = () =>
     Boolean(selectedFile && referenceBoundToFileRef.current === selectedFile && referenceImageRefId.current);
@@ -3423,8 +3525,7 @@ export default function App() {
     }
     try {
       setStatus("SWITCHING VIDU REFERENCE...");
-      const prepared = await prepareReferenceImageForUpload(selectedFile, { enhance: enhanceMask });
-      const imageUrl = await fileToViduDataUri(prepared);
+      const imageUrl = await getReferenceDataUri(selectedFile);
       await applyViduEdit({
         imageUrl,
         editingType: "subject_replacement",
@@ -3448,8 +3549,7 @@ export default function App() {
     if (!selectedFile) return;
     try {
       setStatus("SWITCHING VIDU BACKGROUND...");
-      const prepared = await prepareReferenceImageForUpload(selectedFile, { enhance: enhanceMask });
-      const imageUrl = await fileToViduDataUri(prepared);
+      const imageUrl = await getReferenceDataUri(selectedFile);
       await applyViduEdit({
         imageUrl,
         editingType: checked ? "background_replacement" : "subject_replacement",
@@ -3467,8 +3567,7 @@ export default function App() {
     try {
       setStatus("SWITCHING VIDU REFERENCE...");
       setActiveBackgroundSceneId("");
-      const prepared = await prepareReferenceImageForUpload(file, { enhance: enhanceMask });
-      const imageUrl = await fileToViduDataUri(prepared);
+      const imageUrl = await getReferenceDataUri(file);
       if (viduControllerRef.current !== controller) return;
       controller.switchPrompt({
         imageUrl,
@@ -3592,8 +3691,7 @@ export default function App() {
       editingType = "background_replacement";
     } else {
       setStatus("PREPARING REFERENCE FOR VIDU...");
-      const preparedFile = await prepareReferenceImageForUpload(selectedFile, { enhance: enhanceMask });
-      imageUrl = await fileToViduDataUri(preparedFile);
+      imageUrl = await getReferenceDataUri(selectedFile);
       editingType = useReferenceBackground ? "background_replacement" : "subject_replacement";
     }
 
@@ -3616,19 +3714,17 @@ export default function App() {
       outputVideo: outputVideoRef.current,
       onLive: () => {
         if (!isRunningRef.current) return;
-        transformOutputReadyRef.current = true;
+        // The renderer accepted the session, but the edited stream is not visible
+        // yet (RTC join + first transformed frames still pending). Do NOT start
+        // billing here — credits must only run once output is actually live.
         setStatus("VIDU RENDERER LIVE — WAITING FOR EDITED STREAM…");
-        void ensureBillingForGeneration(0);
-      },
-      onLocalPreview: () => {
-        if (localStreamRef.current) {
-          localStreamRef.current.getTracks().forEach((track) => track.stop());
-          localStreamRef.current = null;
-        }
-        setCameraActive(false);
       },
       onSubscribed: () => {
         if (!isRunningRef.current) return;
+        // Billing is opened by armFirstFrameBilling() the moment a real output
+        // frame is presented — not here, where the remote view has only just
+        // been bound and the meter is not yet warranted.
+        transformOutputReadyRef.current = true;
         setStatus("VIDU LIVE — EDITING ACTIVE");
         if (shouldUseMobileTheater()) {
           void enterOutputTheater({ silent: true, force: true, requireStream: false });
@@ -3741,6 +3837,10 @@ export default function App() {
 
     billingSessionIdRef.current = null;
     transformOutputReadyRef.current = false;
+    if (firstFrameBillingCancelRef.current) {
+      firstFrameBillingCancelRef.current();
+      firstFrameBillingCancelRef.current = null;
+    }
     trialSessionCapRef.current =
       isTrialAccountRef.current && !allowPurchaseRef.current ? TRIAL_MAX_SESSION_SECONDS : 0;
     setRunningState(true);
@@ -3748,6 +3848,11 @@ export default function App() {
 
     try {
       await startViduSession();
+      // Session is up (camera publishing / RTC joined). Bill only once the
+      // edited output actually starts rendering frames.
+      if (isRunningRef.current) {
+        firstFrameBillingCancelRef.current = armFirstFrameBilling();
+      }
     } catch (viduErr) {
       console.error(viduErr);
       const sid = billingSessionIdRef.current;
@@ -3755,6 +3860,10 @@ export default function App() {
       clearClockTimer();
       clearHeartbeat();
       clearBillingOpenFallback();
+      if (firstFrameBillingCancelRef.current) {
+        firstFrameBillingCancelRef.current();
+        firstFrameBillingCancelRef.current = null;
+      }
       if (sid) void endBillingSession(sid);
       const pending = viduControllerRef.current;
       viduControllerRef.current = null;
@@ -3804,6 +3913,10 @@ export default function App() {
     }
     clearBillingOpenFallback();
     transformOutputReadyRef.current = false;
+    if (firstFrameBillingCancelRef.current) {
+      firstFrameBillingCancelRef.current();
+      firstFrameBillingCancelRef.current = null;
+    }
     connectAttemptRef.current += 1;
     if (fpsIntervalRef.current) clearInterval(fpsIntervalRef.current);
     clearClockTimer();
@@ -3831,7 +3944,9 @@ export default function App() {
       exitMobileTheater().catch(() => {});
     }
     if (outputVideoRef.current) outputVideoRef.current.srcObject = null;
-    if (localVideoRef.current) localVideoRef.current.srcObject = null;
+    // Release the local camera now that the session is over (we keep it attached
+    // during the live session so the preview never goes black).
+    stopLocalVideoStream();
   };
   stopTransformationRef.current = stopTransformation;
 

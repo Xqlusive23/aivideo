@@ -262,15 +262,6 @@ export class ViduEditingController {
       }
     }
 
-    const previousStream = this.localVideo?.srcObject || null;
-    if (this.localVideo) {
-      try {
-        await engine.setLocalViewConfig(this.localVideo, 1);
-      } catch (err) {
-        this.onEvent({ event: "local_preview_error", message: err?.message || String(err) });
-      }
-    }
-
     const rtc = this.creation.rtc;
     await engine.joinChannel(rtc.token, rtc.user_id);
     if (this.ended) throw new Error("Vidu session was stopped.");
@@ -287,51 +278,12 @@ export class ViduEditingController {
       audio: this.audioEnabled,
     });
 
-    if (this.localVideo) {
-      let attached = await this._waitForLocalPreview(previousStream, 6000);
-      if (!attached) {
-        try {
-          await engine.startPreview();
-        } catch (err) {
-          this.onEvent({ event: "local_preview_error", message: err?.message || String(err) });
-        }
-        attached = await this._waitForLocalPreview(previousStream, 4000);
-      }
-      if (attached) {
-        this.onEvent({ event: "local_preview_attached" });
-        this.onLocalPreview({ stream: this.localVideo.srcObject });
-      } else {
-        this.onEvent({
-          event: "local_preview_missing",
-          message: "AliRTC did not attach the camera to the local preview.",
-          has_camera: Boolean(engine.isCameraOn?.()),
-        });
-      }
-    }
-
+    // NOTE: We intentionally do NOT call engine.setLocalViewConfig()/startPreview()
+    // on the studio's local preview <video>. AliRTC manages its own capture for
+    // publishing; hijacking the preview element made the webcam feed go black and
+    // forced us to stop the page's getUserMedia stream mid-session. Leaving the
+    // page's own camera stream attached keeps the local preview alive.
     return this;
-  }
-
-  async _waitForLocalPreview(previousStream, timeoutMs) {
-    const video = this.localVideo;
-    if (!video) return false;
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      if (this.ended) return false;
-      const stream = video.srcObject;
-      const track = stream?.getVideoTracks?.()[0];
-      if (
-        stream &&
-        stream !== previousStream &&
-        track &&
-        track.readyState === "live" &&
-        video.videoWidth > 0
-      ) {
-        return true;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
-    return false;
   }
 
   _bindRtcEvents() {
@@ -472,6 +424,9 @@ export async function startViduEditing({
   onSubscribed,
   onLocalPreview,
 }) {
+  // Warm the AliRTC SDK from the CDN in parallel with session creation and the
+  // Vidu control handshake, so the script is already cached when we join RTC.
+  loadAliRtcSdk().catch(() => {});
   const creation = await createViduSession({ ledgerUrl, authHeaders, imageUrl, editingType });
   const controller = new ViduEditingController({
     ledgerUrl,

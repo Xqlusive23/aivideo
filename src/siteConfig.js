@@ -131,7 +131,7 @@ export const TAWK_PROPERTY_ID = String(
 export const TAWK_WIDGET_ID = String(import.meta.env?.VITE_TAWK_WIDGET_ID || "1jv109gb2").trim();
 
 export const WINDOWS_DOWNLOAD_FALLBACK =
-  "https://github.com/Xqlusive23/aivideo/releases/download/v0.3.23/InspireTech.Setup.0.3.23.exe";
+  "https://github.com/Xqlusive23/aivideo/releases/download/v0.3.27/InspireTech-Setup-0.3.27.exe";
 
 // Vercel may still have a stale VITE_WINDOWS_DOWNLOAD_URL — LandingPage resolves latest from GitHub.
 export const WINDOWS_DOWNLOAD_URL =
