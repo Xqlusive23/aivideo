@@ -99,6 +99,25 @@ function getUnityCaptureInstallDir() {
   return null;
 }
 
+function getMfCameraInstallDir() {
+  const bundled = getDriversPath("mf-virtualcam");
+  if (fs.existsSync(path.join(bundled, "InspireTechVCamSource.dll"))) {
+    return bundled;
+  }
+  const dev = path.join(__dirname, "native", "mf-virtualcam", "build", "bin");
+  if (fs.existsSync(path.join(dev, "InspireTechVCamSource.dll"))) {
+    return dev;
+  }
+  return null;
+}
+
+function getStagedMfCameraDir() {
+  const base =
+    process.env.ProgramData ||
+    path.join(process.env.SystemDrive || "C:", "ProgramData");
+  return path.join(base, "InspireTech", "MfVirtualCam");
+}
+
 function getVbCableBundleDir() {
   const dir = getDriversPath("vb-cable");
   return fs.existsSync(dir) ? dir : null;
@@ -138,6 +157,8 @@ module.exports = {
   getAudioFeederCommand,
   getUnityCaptureInstallDir,
   getStagedUnityCaptureDir,
+  getMfCameraInstallDir,
+  getStagedMfCameraDir,
   getVbCableBundleDir,
   getVbCableInstaller,
   isVbCableBundleComplete,

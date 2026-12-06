@@ -156,41 +156,25 @@ installer with an Authenticode certificate.
 - Driver install requires UAC approval on first run
 - Windows only
 
-## WhatsApp Desktop compatibility
+## WhatsApp Desktop compatibility (direct camera)
 
-**InspireTech Camera will not appear in WhatsApp Desktop** on Windows. This is
-not a bug in InspireTech — it is an API mismatch:
+This build includes a **Windows 11 Media Foundation virtual camera** path (in addition to Unity Capture/DirectShow) so WhatsApp Desktop can see **InspireTech Camera**.
 
-| App type | Camera API | InspireTech Camera |
-|----------|------------|-------------------|
-| Telegram, Discord, Zoom (most builds) | DirectShow (or hybrid) | Works |
-| WhatsApp Desktop | Media Foundation only | **Not listed** |
+- **WhatsApp Desktop (Win11 22H2+)**: select **InspireTech Camera** (MF virtual camera).
+- **Zoom/Telegram/Discord/OBS**: select **InspireTech Camera** (DirectShow/Unity Capture, as before).
 
-Unity Capture (what we use today) is a **DirectShow** filter. WhatsApp Desktop
-only enumerates **Media Foundation** cameras — the same reason OBS Virtual Camera
-does not show up there either.
+Notes:
+- MF virtual camera requires **Windows 11 build 22000+ (22H2+)** and admin registration (the app handles this in driver setup).
+- The MF camera is fed by the same desktop feeder over a local shared-memory frame mailbox (no OBS needed).
+- On Windows 10, WhatsApp Desktop still cannot use the DirectShow-only camera; use WhatsApp Web or a supported calling app.
 
-### Workarounds today
+### Build the MF camera component (one-time, Win11 dev machine)
 
-1. **Use Telegram / Discord / Zoom** for video calls with InspireTech Camera
-   (already works).
+Requires Visual Studio Build Tools (Desktop C++) + Windows 11 SDK + CMake:
 
-2. **WhatsApp Web** in Chrome or Edge — open [web.whatsapp.com](https://web.whatsapp.com),
-   start a video call, and check if **InspireTech Camera** appears in the browser
-   camera picker. Browsers often expose DirectShow devices even when the desktop
-   app does not.
+```powershell
+cd aivideo-companion
+npm run build:mf-cam
+```
 
-3. **SplitCam bridge** (free) — some users feed a DirectShow source into
-   [SplitCam](https://splitcam.com/), which registers a camera WhatsApp Desktop
-   can see. Manual extra setup; not bundled with InspireTech.
-
-4. **Pop Out window** — use the in-app “Pop Out for OBS” button and capture that
-   floating window if your calling app supports window capture (WhatsApp Desktop
-   video calls do not — this helps OBS/other tools only).
-
-### Planned fix (Win11+)
-
-A **Media Foundation** virtual camera via `MFCreateVirtualCamera` (Windows 11
-22H2+) would make InspireTech appear in WhatsApp Desktop. This requires a native
-C++ media source component — on the roadmap as a follow-up to the current
-DirectShow path.
+This outputs `resources/drivers/mf-virtualcam/` (DLL + manager + install scripts) which is packaged by `npm run dist`.

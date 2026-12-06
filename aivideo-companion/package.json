@@ -19,7 +19,9 @@
     "dist": "npm run build:web && npm run build:feeders && electron-builder --win",
     "dist:dir": "npm run build:web && npm run build:feeders && electron-builder --win --dir",
     "dist:fresh": "node scripts/clean-dist.js release-new && npm run build:web && npm run build:feeders && electron-builder --win --config.directories.output=release-new",
-    "dist:prod": "node scripts/clean-dist.js release-prod && npm run build:web && npm run build:feeders && electron-builder --win --config.directories.output=release-prod"
+    "dist:prod": "node scripts/clean-dist.js release-prod && npm run build:web && npm run build:feeders && electron-builder --win --config.directories.output=release-prod",
+    "build:mf-cam": "powershell -ExecutionPolicy Bypass -File scripts/build-mf-virtualcam.ps1",
+    "prepare:drivers:all": "npm run build:unity-capture && npm run prepare:drivers"
   },
   "dependencies": {
     "electron-updater": "^6.6.2"
@@ -46,13 +48,16 @@
       "preload.js",
       "setup/**/*",
       "virtualcam_feeder.py",
-      "audio_feeder.py"
+      "audio_feeder.py",
+      "native/mf-virtualcam/FrameProtocol.h"
     ],
     "extraResources": [
       {
         "from": "../dist",
         "to": "app",
-        "filter": ["**/*"]
+        "filter": [
+          "**/*"
+        ]
       },
       {
         "from": "resources/feeder/virtualcam_feeder.exe",
@@ -65,19 +70,32 @@
       {
         "from": "resources/drivers/unity-capture-bundle",
         "to": "drivers/unity-capture",
-        "filter": ["**/*"]
+        "filter": [
+          "**/*"
+        ]
       },
       {
         "from": "resources/drivers/vb-cable",
         "to": "drivers/vb-cable",
-        "filter": ["**/*"]
+        "filter": [
+          "**/*"
+        ]
+      },
+      {
+        "from": "resources/drivers/mf-virtualcam",
+        "to": "drivers/mf-virtualcam",
+        "filter": [
+          "**/*"
+        ]
       }
     ],
     "win": {
       "target": [
         {
           "target": "nsis",
-          "arch": ["x64"]
+          "arch": [
+            "x64"
+          ]
         }
       ],
       "artifactName": "InspireTech-Setup-${version}.${ext}",

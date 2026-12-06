@@ -7,6 +7,8 @@ const {
   getSetupStatePath,
   getUnityCaptureInstallDir,
   getStagedUnityCaptureDir,
+  getMfCameraInstallDir,
+  getStagedMfCameraDir,
   getVbCableBundleDir,
   getVbCableInstaller,
   isVbCableBundleComplete,
@@ -459,52 +461,51 @@ async function installVirtualCamera(options = {}) {
     await uninstallVirtualCamera(bundleDir);
   }
 
-  if (!cleanReinstall && (await isVirtualCameraInstalled())) {
+  let unityInstalled = await isVirtualCameraInstalled();
+  if (!cleanReinstall && unityInstalled) {
+    try { await installMfVirtualCamera({ cleanReinstall: false }); } catch (e) { console.warn("[setup] MF camera install skipped:", e?.message || e); }
     return true;
   }
 
-  const manualBatPath = path.join(getStagedUnityCaptureDir(), "InstallInspireTech.bat");
-  const promoteTemplate = getPromoteUnityCaptureBat();
-  if (!promoteTemplate) {
-    throw new Error("PromoteUnityCapture.bat is missing from this build.");
-  }
-
-  const promoteBat = path.join(app.getPath("temp"), "inspiretech-promote-camera.bat");
-  copyFileWithoutMotw(promoteTemplate, promoteBat);
-
-  const exitFile = path.join(app.getPath("temp"), "inspiretech-promote-exit.txt");
-  try {
-    fs.unlinkSync(exitFile);
-  } catch {
-    // ignore
-  }
-
-  const quotedArgs = [bundleDir, exitFile]
-    .map((arg) => `"${String(arg).replace(/"/g, '""')}"`)
-    .join(" ");
-  const cmdLine = `"${promoteBat.replace(/"/g, '""')}" ${quotedArgs}`;
-
-  try {
-    await runElevatedViaVbs(cmdLine, app.getPath("temp"), { exitFile });
-  } catch (error) {
-    // Install can fail when re-registering an already-working driver — don't block the user.
-    if (await isVirtualCameraInstalled()) {
-      return true;
+  if (!unityInstalled) {
+    const manualBatPath = path.join(getStagedUnityCaptureDir(), "InstallInspireTech.bat");
+    const promoteTemplate = getPromoteUnityCaptureBat();
+    if (!promoteTemplate) {
+      throw new Error("PromoteUnityCapture.bat is missing from this build.");
     }
-    throw runElevatedError(error.code || 1, stepLabel, manualBatPath);
-  } finally {
+
+    const promoteBat = path.join(app.getPath("temp"), "inspiretech-promote-camera.bat");
+    copyFileWithoutMotw(promoteTemplate, promoteBat);
+
+    const exitFile = path.join(app.getPath("temp"), "inspiretech-promote-exit.txt");
+    try { fs.unlinkSync(exitFile); } catch {}
+
+    const quotedArgs = [bundleDir, exitFile].map((arg) => '"' + String(arg).replace(/"/g, '""') + '"').join(" ");
+    const cmdLine = '"' + promoteBat.replace(/"/g, '""') + '" ' + quotedArgs;
+
     try {
-      fs.unlinkSync(promoteBat);
-    } catch {
-      // ignore
+      await runElevatedViaVbs(cmdLine, app.getPath("temp"), { exitFile });
+    } catch (error) {
+      if (!(await isVirtualCameraInstalled())) {
+        throw runElevatedError(error.code || 1, stepLabel, manualBatPath);
+      }
+    } finally {
+      try { fs.unlinkSync(promoteBat); } catch {}
+    }
+
+    unityInstalled = await waitForDetection(isVirtualCameraInstalled, 12, 1000);
+    if (!unityInstalled) {
+      throw new Error(stepLabel + " was not detected after install. Close Chrome, reboot Windows, then double-click:\n" + manualBatPath);
     }
   }
 
-  const installed = await waitForDetection(isVirtualCameraInstalled, 12, 1000);
-  if (!installed) {
-    throw new Error(
-      `${stepLabel} was not detected after install. Close Chrome, reboot Windows, then double-click:\n${manualBatPath}`
-    );
+  // Best-effort: MF virtual camera for WhatsApp Desktop / Windows 11 (no DirectShow).
+  try {
+    const mf = await installMfVirtualCamera({ cleanReinstall });
+    if (mf?.warning) console.warn("[setup] MF camera warning:", mf.warning);
+    if (mf?.skipped) console.log("[setup] MF camera skipped:", mf.reason);
+  } catch (e) {
+    console.warn("[setup] MF camera install failed (Unity Capture still installed):", e?.message || e);
   }
   return true;
 }
@@ -581,6 +582,72 @@ async function installVirtualAudio(options = {}) {
   return true;
 }
 
+function isWindows11MfSupported() {
+  const rel = String(process.getSystemVersion?.() || "");
+  const m = rel.match(/(d+).(d+).(d+)/);
+  if (!m) return process.platform === "win32";
+  return Number(m[1]) === 10 && Number(m[3] || 0) >= 22000;
+}
+
+async function isMfVirtualCameraInstalled() {
+  const clsid = "{3cad447d-f283-4af4-a3b2-6f5363309f52}";
+  const out = await regQueryValue(`HKLM\SOFTWARE\Classes\CLSID\${clsid}\InprocServer32`);
+  const dll = parseRegDefaultPath(out);
+  return Boolean(dll && fs.existsSync(dll));
+}
+
+function execFileAsync(command, args, options = {}) {
+  return new Promise((resolve, reject) => {
+    execFile(command, args, { windowsHide: true, ...options }, (error, stdout, stderr) => {
+      if (error) { error.stdout = stdout; error.stderr = stderr; reject(error); return; }
+      resolve({ stdout, stderr });
+    });
+  });
+}
+
+async function installMfVirtualCamera(options = {}) {
+  const { cleanReinstall = false } = options;
+  const supported = isWindows11MfSupported();
+  const bundleDir = getMfCameraInstallDir();
+  if (!supported || !bundleDir) {
+    return { installed: false, skipped: true, reason: !supported ? "Windows 11 22H2+ required" : "MF camera bundle not included in this build" };
+  }
+  const srcDll = path.join(bundleDir, "InspireTechVCamSource.dll");
+  const managerExe = path.join(bundleDir, "InspireTechVCamManager.exe");
+  const installBat = path.join(bundleDir, "InstallMfCamera.bat");
+  if (!fs.existsSync(srcDll) || !fs.existsSync(managerExe) || !fs.existsSync(installBat)) {
+    return { installed: false, skipped: true, reason: "MF camera files incomplete" };
+  }
+  if (!cleanReinstall && (await isMfVirtualCameraInstalled())) {
+    try { await execFileAsync(managerExe, ["register"], { timeout: 30000 }); } catch {}
+    return { installed: true, skipped: false };
+  }
+  const staged = getStagedMfCameraDir();
+  fs.mkdirSync(staged, { recursive: true });
+  for (const name of fs.readdirSync(bundleDir)) {
+    const from = path.join(bundleDir, name);
+    const to = path.join(staged, name);
+    try { copyFileWithoutMotw(from, to); } catch {}
+  }
+  // ensure promote bat
+  const promoteTemplate = path.join(__dirname, "scripts", "templates", "PromoteMfCamera.bat");
+  const promoteBat = path.join(staged, "PromoteMfCamera.bat");
+  if (fs.existsSync(promoteTemplate)) copyFileWithoutMotw(promoteTemplate, promoteBat);
+  if (!fs.existsSync(promoteBat)) throw new Error("PromoteMfCamera.bat missing from this build.");
+  const exitFile = path.join(app.getPath("temp"), "inspiretech-mf-exit.txt");
+  try { fs.unlinkSync(exitFile); } catch {}
+  const quotedArgs = [staged, exitFile].map((a) => '"' + String(a).replace(/"/g, '""') + '"').join(" ");
+  const cmdLine = '"' + promoteBat.replace(/"/g, '""') + '" ' + quotedArgs;
+  try {
+    await runElevatedViaVbs(cmdLine, staged, { exitFile, allowedExitCodes: [0] });
+  } catch (error) {
+    if (await isMfVirtualCameraInstalled()) return { installed: true, skipped: false, warning: String(error?.message || error) };
+    throw new Error(`InspireTech Camera (MF / WhatsApp Desktop) failed: ${error?.message || error}`);
+  }
+  const ok = await waitForDetection(isMfVirtualCameraInstalled, 8, 800);
+  return { installed: ok, skipped: false };
+}
+
 function missingDriverMessage(status) {
   const missing = [];
   if (!status.cameraInstalled) {
@@ -594,19 +661,25 @@ function missingDriverMessage(status) {
 }
 
 async function getSetupStatus() {
-  const [cameraInstalled, audioInstalled] = await Promise.all([
+  const [cameraInstalled, audioInstalled, mfCameraInstalled] = await Promise.all([
     isVirtualCameraInstalled(),
     isVirtualAudioInstalled(),
+    isMfVirtualCameraInstalled().catch(() => false),
   ]);
 
   const state = readSetupState();
   const vbCableBundled = isVbCableBundleComplete();
   const unityCaptureBundled = Boolean(getUnityCaptureInstallDir());
+  const mfCameraBundled = Boolean(getMfCameraInstallDir());
+  const mfCameraSupported = isWindows11MfSupported();
   const skipVirtualAudio = Boolean(state.skipVirtualAudio);
 
   return {
     cameraInstalled,
     audioInstalled,
+    mfCameraInstalled,
+    mfCameraBundled,
+    mfCameraSupported,
     setupComplete: Boolean(state.setupComplete),
     skipVirtualAudio,
     vbCableBundled,

@@ -61,3 +61,8 @@ aivideo-companion/resources/drivers/vb-cable/*
 *.sw?
 
 .vercel
+
+# MF virtual camera native build outputs
+aivideo-companion/native/mf-virtualcam/build/
+aivideo-companion/resources/drivers/mf-virtualcam/
+

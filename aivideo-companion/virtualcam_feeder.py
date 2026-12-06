@@ -1,53 +1,130 @@
-"""
-virtualcam_feeder.py — receives raw RGBA video frames from Electron's main
-process (main.js) over stdin, and pushes each one into a real system
-virtual camera device via pyvirtualcam's Unity Capture backend.
-
-This is the actual piece that makes "InspireTech Camera" show up in Zoom's/
-Telegram's/Discord's camera dropdown — Unity Capture registers a real
-DirectShow virtual camera device on Windows; this script is just the thing
-feeding it frames, frame by frame, for as long as it keeps running.
+﻿"""
+virtualcam_feeder.py - receives raw RGBA video frames from Electron's main
+process (main.js) over stdin, and pushes each one into:
+  1) Unity Capture DirectShow virtual camera (Zoom/Telegram/Discord), when available
+  2) a shared-memory mailbox for the MF virtual camera (WhatsApp Desktop / Win11)
 
 Protocol read from stdin (matches what main.js writes):
     [4 bytes: big-endian uint32 frame byte length] [that many raw RGBA bytes]
 repeated for as long as frames keep arriving.
-
-One-time setup needed before this will do anything (see README.md):
-    1. Install Unity Capture's driver (schellingb/UnityCapture on GitHub).
-    2. pip install pyvirtualcam numpy
-
-Unity Capture's native idle buffer is yellowish. We send an opaque black
-frame immediately, then keep sending on the same thread that opened the
-camera (DirectShow/shared-memory updates fail if send() is called from a
-worker thread — calling apps then stay on a blank/black picture).
 """
 
 import argparse
+import ctypes
+import mmap
 import struct
 import sys
 import threading
+import time
 
 import numpy as np
-import pyvirtualcam
+
+try:
+    import pyvirtualcam
+except Exception:
+    pyvirtualcam = None
 
 sys.stdout.reconfigure(encoding="utf-8")
 sys.stderr.reconfigure(encoding="utf-8")
 
+# Shared-memory mailbox for MF virtual camera (WhatsApp Desktop / Win11)
+MF_MAGIC = 0x49545643
+MF_VERSION = 1
+MF_MAX_W = 1920
+MF_MAX_H = 1920
+MF_MAX_FRAME_BYTES = MF_MAX_W * MF_MAX_H * 4
+MF_HEADER_SIZE = 40
+MF_MAPPING_SIZE = MF_HEADER_SIZE + MF_MAX_FRAME_BYTES
+MF_MAPPING_NAMES = ["Global\\InspireTechVCamFrame", "Local\\InspireTechVCamFrame"]
+MF_MUTEX_NAMES = ["Global\\InspireTechVCamFrameMutex", "Local\\InspireTechVCamFrameMutex"]
+MF_EVENT_NAMES = ["Global\\InspireTechVCamFrameEvent", "Local\\InspireTechVCamFrameEvent"]
+
+
+class MfMailboxWriter:
+    def __init__(self):
+        self.mm = None
+        self.mutex = None
+        self.event = None
+        self.seq = 0
+        self.name_used = None
+
+    def _create_named_objects(self):
+        if self.mm is not None:
+            return True
+        for map_name, mtx_name, evt_name in zip(MF_MAPPING_NAMES, MF_MUTEX_NAMES, MF_EVENT_NAMES):
+            try:
+                mm = mmap.mmap(-1, MF_MAPPING_SIZE, tagname=map_name)
+                mm.seek(0)
+                mm.write(b"\x00" * MF_HEADER_SIZE)
+                mm.seek(0)
+                self.mm = mm
+                self.name_used = map_name
+                break
+            except Exception:
+                continue
+        if self.mm is None:
+            return False
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        for mtx_name in MF_MUTEX_NAMES:
+            self.mutex = k32.CreateMutexW(None, False, mtx_name)
+            if self.mutex:
+                break
+        for evt_name in MF_EVENT_NAMES:
+            self.event = k32.CreateEventW(None, False, False, evt_name)
+            if self.event:
+                break
+        return True
+
+    def write(self, frame_rgba: bytes, width: int, height: int):
+        if not self._create_named_objects():
+            return False
+        n = width * height * 4
+        if n > MF_MAX_FRAME_BYTES or len(frame_rgba) < n:
+            return False
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        if self.mutex:
+            k32.WaitForSingleObject(self.mutex, 100)
+        try:
+            self.seq += 1
+            ts = int(time.time() * 10_000_000) + 116444736000000000
+            header = struct.pack("<IIIIIIQq", MF_MAGIC, MF_VERSION, width, height, width * 4, n, self.seq, ts)
+            self.mm.seek(0)
+            self.mm.write(header)
+            self.mm.write(frame_rgba[:n])
+        finally:
+            if self.mutex:
+                k32.ReleaseMutex(self.mutex)
+        if self.event:
+            k32.SetEvent(self.event)
+        return True
+
+    def close(self):
+        try:
+            if self.mm:
+                self.mm.close()
+        except Exception:
+            pass
+        self.mm = None
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        if self.mutex:
+            k32.CloseHandle(self.mutex)
+            self.mutex = None
+        if self.event:
+            k32.CloseHandle(self.event)
+            self.event = None
+
 
 def read_exact(stream, n):
-    """Reads exactly n bytes, looping as needed — a single stream.read(n)
-    call isn't guaranteed to return all n bytes at once on every platform."""
     buf = b""
     while len(buf) < n:
         chunk = stream.read(n - len(buf))
         if not chunk:
-            return None  # stdin closed / Electron process ended
+            return None
         buf += chunk
     return buf
 
 
 def make_idle_frame(width, height):
-    """Opaque black RGBA — overrides Unity Capture's yellowish default buffer."""
     frame = np.zeros((height, width, 4), dtype=np.uint8)
     frame[:, :, 3] = 255
     return frame
@@ -67,14 +144,16 @@ def main():
 
     print(
         f"Starting virtual camera {args.width}x{args.height}@{args.fps} "
-        f"as '{args.device}' (Unity Capture)...",
+        f"as '{args.device}' (Unity Capture + MF mailbox)...",
         flush=True,
     )
 
-    frame_size = args.width * args.height * 4  # RGBA = 4 bytes/pixel
+    frame_size = args.width * args.height * 4
     latest_lock = threading.Lock()
     latest_frame = make_idle_frame(args.width, args.height)
     stop_reader = threading.Event()
+    mf = MfMailboxWriter()
+    mf.write(latest_frame.tobytes(), args.width, args.height)
 
     def stdin_loop():
         nonlocal latest_frame
@@ -83,20 +162,18 @@ def main():
             while not stop_reader.is_set():
                 header = read_exact(stdin, 4)
                 if header is None:
-                    print("stdin closed — stopping.", flush=True)
+                    print("stdin closed - stopping.", flush=True)
                     break
                 (length,) = struct.unpack(">I", header)
 
                 payload = read_exact(stdin, length)
                 if payload is None:
-                    print("stdin closed mid-frame — stopping.", flush=True)
+                    print("stdin closed mid-frame - stopping.", flush=True)
                     break
 
                 if length != frame_size:
-                    # Renderer sent a frame at a different resolution than
-                    # expected — skip it rather than crash the whole feeder.
                     print(
-                        f"⚠️  Got {length} bytes, expected {frame_size} — skipping frame.",
+                        f"Got {length} bytes, expected {frame_size} - skipping frame.",
                         flush=True,
                     )
                     continue
@@ -105,6 +182,7 @@ def main():
                     (args.height, args.width, 4)
                 ).copy()
                 frame[:, :, 3] = 255
+                mf.write(frame.tobytes(), args.width, args.height)
                 with latest_lock:
                     latest_frame = frame
         finally:
@@ -113,19 +191,46 @@ def main():
     reader = threading.Thread(target=stdin_loop, name="virtualcam-stdin", daemon=True)
     reader.start()
 
-    with pyvirtualcam.Camera(
-        width=args.width,
-        height=args.height,
-        fps=args.fps,
-        fmt=pyvirtualcam.PixelFormat.RGBA,  # Unity Capture specifically supports RGBA (most backends don't)
-        backend="unitycapture",
-        device=args.device,
-    ) as cam:
-        print(f"✅ Virtual camera active as: {cam.device}", flush=True)
-        print("Zoom/Telegram/Discord should now be able to select this as a camera.", flush=True)
+    if pyvirtualcam is None:
+        print("pyvirtualcam not available; running MF mailbox feeder only.", flush=True)
+        try:
+            while not stop_reader.is_set():
+                with latest_lock:
+                    frame = latest_frame
+                mf.write(frame.tobytes(), args.width, args.height)
+                time.sleep(1 / max(args.fps, 1))
+        finally:
+            stop_reader.set()
+            reader.join(timeout=2.0)
+            mf.close()
+        return
 
-        # First send MUST happen on this thread so DirectShow clients see a
-        # real buffer instead of Unity's yellow unused memory.
+    try:
+        cam_ctx = pyvirtualcam.Camera(
+            width=args.width,
+            height=args.height,
+            fps=args.fps,
+            fmt=pyvirtualcam.PixelFormat.RGBA,
+            backend="unitycapture",
+            device=args.device,
+        )
+    except Exception as err:
+        print(f"Unity Capture unavailable ({err}); running MF mailbox feeder only.", flush=True)
+        try:
+            while not stop_reader.is_set():
+                with latest_lock:
+                    frame = latest_frame
+                mf.write(frame.tobytes(), args.width, args.height)
+                time.sleep(1 / max(args.fps, 1))
+        finally:
+            stop_reader.set()
+            reader.join(timeout=2.0)
+            mf.close()
+        return
+
+    with cam_ctx as cam:
+        print(f"Virtual camera active as: {cam.device}", flush=True)
+        print("Zoom/Telegram/Discord should now be able to select this as a camera.", flush=True)
         cam.send(latest_frame)
 
         while not stop_reader.is_set():
@@ -140,6 +245,7 @@ def main():
 
     stop_reader.set()
     reader.join(timeout=2.0)
+    mf.close()
 
 
 if __name__ == "__main__":
