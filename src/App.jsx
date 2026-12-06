@@ -360,6 +360,14 @@ async function assetUrlToDataUri(url) {
   });
 }
 
+async function fetchSceneImageFile(scene) {
+  if (!scene?.image) throw new Error("Scene has no preview image.");
+  const res = await fetch(scene.image);
+  if (!res.ok) throw new Error(`Could not load scene image (HTTP ${res.status}).`);
+  const blob = await res.blob();
+  return new File([blob], `${scene.id}.jpg`, { type: blob.type || "image/jpeg" });
+}
+
 // Keep prompts short and focused - long stacks can yield no edit.
 const DEFAULT_TRANSFORMATION_PROMPT =
   "Substitute the character in the video with the person in the reference image.";
@@ -3405,6 +3413,7 @@ export default function App() {
     referenceImageSourceRef.current = null;
     preparedReferenceFileRef.current = null;
     referenceDataUriCacheRef.current = { file: null, enhance: null, promise: null };
+    sceneDataUriCacheRef.current.clear();
   };
 
   // Prepare + base64-encode the reference once and cache it. Start used to do
@@ -3450,16 +3459,30 @@ export default function App() {
   const referenceCacheMatchesCurrentFile = () =>
     Boolean(selectedFile && referenceBoundToFileRef.current === selectedFile && referenceImageRefId.current);
 
-  const getSceneImageUrl = (scene) => {
+  // Composite the uploaded character onto the scene, then send it with
+  // subject_replacement. Vidu can only do one edit per stream, so this keeps
+  // the character reference applied while giving Vidu the scene to work from.
+  const getSceneCompositeDataUri = (scene) => {
+    const file = selectedFile;
+    if (!file) return assetUrlToDataUri(scene.image);
+    const enhance = Boolean(enhanceMask);
+    const cacheKey = `${scene.id}|${file.name}|${file.size}|${file.lastModified}|${enhance ? 1 : 0}`;
     const cache = sceneDataUriCacheRef.current;
-    if (!cache.has(scene.id)) {
-      const pending = assetUrlToDataUri(scene.image).catch((err) => {
-        cache.delete(scene.id);
+    if (!cache.has(cacheKey)) {
+      const pending = (async () => {
+        const [sceneFile, characterFile] = await Promise.all([
+          fetchSceneImageFile(scene),
+          prepareReferenceImageForUpload(file, { enhance }),
+        ]);
+        const compositeFile = await composeSceneReferenceImage(sceneFile, characterFile);
+        return fileToViduDataUri(compositeFile);
+      })().catch((err) => {
+        cache.delete(cacheKey);
         throw err;
       });
-      cache.set(scene.id, pending);
+      cache.set(cacheKey, pending);
     }
-    return cache.get(scene.id);
+    return cache.get(cacheKey);
   };
 
   const applyViduEdit = async ({ imageUrl, editingType, sceneId = "", note = "" }) => {
@@ -3498,12 +3521,12 @@ export default function App() {
     }
     setApplyingSceneId(scene.id);
     try {
-      const imageUrl = await getSceneImageUrl(scene);
+      const imageUrl = await getSceneCompositeDataUri(scene);
       await applyViduEdit({
         imageUrl,
-        editingType: "background_replacement",
+        editingType: "subject_replacement",
         sceneId: scene.id,
-        note: `Background: ${scene.label}`,
+        note: `Character + ${scene.label}`,
       });
     } catch (err) {
       setApplyingSceneId("");
@@ -3687,8 +3710,8 @@ export default function App() {
     let editingType = "subject_replacement";
     if (activeScene) {
       setStatus("PREPARING SCENE FOR VIDU...");
-      imageUrl = await getSceneImageUrl(activeScene);
-      editingType = "background_replacement";
+      imageUrl = await getSceneCompositeDataUri(activeScene);
+      editingType = "subject_replacement";
     } else {
       setStatus("PREPARING REFERENCE FOR VIDU...");
       imageUrl = await getReferenceDataUri(selectedFile);
@@ -4457,8 +4480,8 @@ export default function App() {
             <p className="itc-prompt-dock-title">Backgrounds</p>
             <p className="itc-prompt-dock-subtitle">
               {isRunning
-                ? "Tap a scene to switch the live background."
-                : "Pick a scene to start with, or keep character swap."}
+                ? "Tap a scene to re-apply your character with that backdrop."
+                : "Pick a scene to place your character in it, or keep character swap."}
             </p>
           </div>
           <span className={`itc-scene-dock-status-pill${isRunning ? " is-live" : ""}`}>
