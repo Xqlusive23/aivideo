@@ -193,30 +193,32 @@ function copyDirRecursive(src, dest) {
 }
 
 async function isVirtualCameraInstalled() {
+  // Prefer OBS Virtual Camera (works on Windows 10 & 11, incl. WhatsApp Desktop).
+  const obsDll = path.join(
+    process.env["ProgramFiles"] || "C:\\Program Files",
+    "obs-studio",
+    "core",
+    "win-dshow",
+    "data",
+    "obs-virtualcam-module64.dll"
+  );
+  const obsClsid = "{A3FCE0F5-3493-419F-958A-ABA1250EC20B}";
+  const obsInproc = await regQueryValue(`HKLM\\SOFTWARE\\Classes\\CLSID\\${obsClsid}\\InprocServer32`);
+  const obsPath = parseRegDefaultPath(obsInproc);
+  if ((obsPath && fs.existsSync(obsPath)) || fs.existsSync(obsDll)) return true;
+
+  // Fallback: legacy Unity Capture registration (older installs).
   const clsid64 = "{5c2cd55c-92ad-4999-8666-912bd3e70010}";
   const clsidKey = `HKLM\\SOFTWARE\\Classes\\CLSID\\${clsid64}`;
   const clsidInfo = await regQueryValue(clsidKey);
-  if (clsidInfo.includes(VIRTUAL_CAMERA_NAME)) {
-    const inprocKey = `${clsidKey}\\InprocServer32`;
-    const inproc = await regQueryValue(inprocKey);
+  if (clsidInfo.includes("InspireTech Camera") || clsidInfo.includes(VIRTUAL_CAMERA_NAME)) {
+    const inproc = await regQueryValue(`${clsidKey}\\InprocServer32`);
     const dllPath = parseRegDefaultPath(inproc);
-    if (dllPath && fs.existsSync(dllPath)) {
-      return true;
-    }
-    // Name registered — treat as installed even if DLL path parsing fails.
+    if (dllPath && fs.existsSync(dllPath)) return true;
     return true;
-  }
-
-  const searches = [
-    ["HKLM\\SOFTWARE\\Classes\\CLSID", VIRTUAL_CAMERA_NAME],
-    ["HKLM\\SOFTWARE\\WOW6432Node\\Classes\\CLSID", VIRTUAL_CAMERA_NAME],
-  ];
-  for (const [rootKey, term] of searches) {
-    if (await regQueryContains(rootKey, term)) return true;
   }
   return false;
 }
-
 function parseRegDefaultPath(regOutput) {
   if (!regOutput) return "";
   const defaultMatch = regOutput.match(/\(Default\)\s+REG_SZ\s+(.+)/i);
@@ -452,62 +454,49 @@ async function prepareUnityCaptureStaging() {
 
 async function installVirtualCamera(options = {}) {
   const { cleanReinstall = false } = options;
-  const stepLabel = "InspireTech Camera (Unity Capture)";
+  const stepLabel = "OBS Virtual Camera";
   cleanupInstallTempFiles();
 
-  const { bundleDir } = await prepareUnityCaptureStaging();
-
-  if (cleanReinstall) {
-    await uninstallVirtualCamera(bundleDir);
+  if (await isVirtualCameraInstalled()) {
+    return { installed: true, skipped: false, name: "OBS Virtual Camera" };
   }
 
-  let unityInstalled = await isVirtualCameraInstalled();
-  if (!cleanReinstall && unityInstalled) {
-    try { await installMfVirtualCamera({ cleanReinstall: false }); } catch (e) { console.warn("[setup] MF camera install skipped:", e?.message || e); }
-    return true;
-  }
+  const obsDir = path.join(process.env["ProgramFiles"] || "C:\\Program Files", "obs-studio");
+  const obsExe = path.join(obsDir, "bin", "64bit", "obs64.exe");
+  const obsDll = path.join(obsDir, "core", "win-dshow", "data", "obs-virtualcam-module64.dll");
+  const obsInstallBat = path.join(obsDir, "core", "win-dshow", "data", "virtualcam-install.bat");
+  const bundledObsInstaller = path.join(getDriversPath("obs-virtualcam") || "", "OBS-VirtualCam-Installer.exe");
 
-  if (!unityInstalled) {
-    const manualBatPath = path.join(getStagedUnityCaptureDir(), "InstallInspireTech.bat");
-    const promoteTemplate = getPromoteUnityCaptureBat();
-    if (!promoteTemplate) {
-      throw new Error("PromoteUnityCapture.bat is missing from this build.");
-    }
-
-    const promoteBat = path.join(app.getPath("temp"), "inspiretech-promote-camera.bat");
-    copyFileWithoutMotw(promoteTemplate, promoteBat);
-
-    const exitFile = path.join(app.getPath("temp"), "inspiretech-promote-exit.txt");
+  if (fs.existsSync(obsDll)) {
+    // OBS present but not registered - register it (admin required).
+    const reg = `regsvr32 /s "${obsDll}"`;
+    const exitFile = path.join(app.getPath("temp"), "inspiretech-obs-reg-exit.txt");
     try { fs.unlinkSync(exitFile); } catch {}
-
-    const quotedArgs = [bundleDir, exitFile].map((arg) => '"' + String(arg).replace(/"/g, '""') + '"').join(" ");
-    const cmdLine = '"' + promoteBat.replace(/"/g, '""') + '" ' + quotedArgs;
-
+    const cmdLine = `${reg} & echo %ERRORLEVEL%> "${exitFile}"`;
     try {
-      await runElevatedViaVbs(cmdLine, app.getPath("temp"), { exitFile });
+      await runElevatedViaVbs(cmdLine, path.dirname(obsDll), { exitFile, allowedExitCodes: [0] });
     } catch (error) {
-      if (!(await isVirtualCameraInstalled())) {
-        throw runElevatedError(error.code || 1, stepLabel, manualBatPath);
-      }
-    } finally {
-      try { fs.unlinkSync(promoteBat); } catch {}
+      throw runElevatedError(error.code || 1, stepLabel, obsInstallBat);
     }
-
-    unityInstalled = await waitForDetection(isVirtualCameraInstalled, 12, 1000);
-    if (!unityInstalled) {
-      throw new Error(stepLabel + " was not detected after install. Close Chrome, reboot Windows, then double-click:\n" + manualBatPath);
-    }
+    const ok = await waitForDetection(isVirtualCameraInstalled, 8, 800);
+    if (!ok) throw new Error(`${stepLabel} registration did not complete. Run as admin: ${obsInstallBat}`);
+    return { installed: true, skipped: false, name: "OBS Virtual Camera" };
   }
 
-  // Best-effort: MF virtual camera for WhatsApp Desktop / Windows 11 (no DirectShow).
-  try {
-    const mf = await installMfVirtualCamera({ cleanReinstall });
-    if (mf?.warning) console.warn("[setup] MF camera warning:", mf.warning);
-    if (mf?.skipped) console.log("[setup] MF camera skipped:", mf.reason);
-  } catch (e) {
-    console.warn("[setup] MF camera install failed (Unity Capture still installed):", e?.message || e);
+  // OBS not installed. If we bundled an installer, run it; otherwise give a clear instruction.
+  const installer = fs.existsSync(bundledObsInstaller) ? bundledObsInstaller : null;
+  if (installer) {
+    await launchElevatedVisible(installer, path.dirname(installer));
+    const ok = await waitForDetection(isVirtualCameraInstalled, 240, 3000);
+    if (!ok) throw new Error(`${stepLabel} was not detected after install. Complete the OBS installer, then retry.`);
+    return { installed: true, skipped: false, name: "OBS Virtual Camera" };
   }
-  return true;
+
+  throw new Error(
+    "OBS Virtual Camera is required (works on Windows 10 & 11, including WhatsApp Desktop). " +
+    "Install OBS Studio (https://obsproject.com/) or place OBS-VirtualCam-Installer.exe in " +
+    "aivideo-companion/resources/drivers/obs-virtualcam/, then retry."
+  );
 }
 
 async function prepareVbCableStaging() {
@@ -584,16 +573,34 @@ async function installVirtualAudio(options = {}) {
 
 function isWindows11MfSupported() {
   const rel = String(process.getSystemVersion?.() || "");
-  const m = rel.match(/(d+).(d+).(d+)/);
-  if (!m) return process.platform === "win32";
-  return Number(m[1]) === 10 && Number(m[3] || 0) >= 22000;
+  const m = rel.match(/(\d+)\.(\d+)\.(\d+)/);
+  if (!m) return false;
+  // MFCreateVirtualCamera API is available on Windows 11 (build >= 22000).
+  return Number(m[1]) >= 10 && Number(m[3] || 0) >= 22000;
 }
 
 async function isMfVirtualCameraInstalled() {
+  if (!isWindows11MfSupported()) return false;
   const clsid = "{3cad447d-f283-4af4-a3b2-6f5363309f52}";
-  const out = await regQueryValue(`HKLM\SOFTWARE\Classes\CLSID\${clsid}\InprocServer32`);
+  const out = await regQueryValue(`HKLM\\SOFTWARE\\Classes\\CLSID\\${clsid}\\InprocServer32`);
   const dll = parseRegDefaultPath(out);
-  return Boolean(dll && fs.existsSync(dll));
+  if (!dll || !fs.existsSync(dll)) return false;
+  try {
+    const q = await runPowerShell(`
+      $d = Get-PnpDevice -Class Camera,Image,Media -ErrorAction SilentlyContinue |
+        Where-Object { $_.FriendlyName -eq '${VIRTUAL_CAMERA_NAME}' -and $_.Status -eq 'OK' };
+      if ($d) { 'true' } else { 'false' }
+    `);
+    // If PnP query works, require an OK device; otherwise fall back to COM registration.
+    if (q.includes("true")) return true;
+    if (q.includes("false")) {
+      // COM registered but no healthy device node => not actually working.
+      return false;
+    }
+  } catch {
+    // ignore and fall back to COM registration check
+  }
+  return true;
 }
 
 function execFileAsync(command, args, options = {}) {
@@ -670,6 +677,7 @@ async function getSetupStatus() {
   const state = readSetupState();
   const vbCableBundled = isVbCableBundleComplete();
   const unityCaptureBundled = Boolean(getUnityCaptureInstallDir());
+  const obsCameraInstalled = cameraInstalled;
   const mfCameraBundled = Boolean(getMfCameraInstallDir());
   const mfCameraSupported = isWindows11MfSupported();
   const skipVirtualAudio = Boolean(state.skipVirtualAudio);
@@ -684,8 +692,9 @@ async function getSetupStatus() {
     skipVirtualAudio,
     vbCableBundled,
     unityCaptureBundled,
+    obsCameraInstalled,
     virtualCameraName: VIRTUAL_CAMERA_NAME,
-    manualCameraInstallBat: path.join(getStagedUnityCaptureDir(), "InstallInspireTech.bat"),
+    manualCameraInstallBat: "Install OBS Studio (includes OBS Virtual Camera): https://obsproject.com/",
     manualVbCableInstaller: getVbCableInstaller(getVbCableBundleDir()),
   };
 }

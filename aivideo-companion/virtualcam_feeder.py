@@ -205,17 +205,25 @@ def main():
             mf.close()
         return
 
-    try:
-        cam_ctx = pyvirtualcam.Camera(
-            width=args.width,
-            height=args.height,
-            fps=args.fps,
-            fmt=pyvirtualcam.PixelFormat.RGBA,
-            backend="unitycapture",
-            device=args.device,
-        )
-    except Exception as err:
-        print(f"Unity Capture unavailable ({err}); running MF mailbox feeder only.", flush=True)
+    cam_ctx = None
+    # Prefer OBS Virtual Camera (works on Windows 10 & 11, incl. WhatsApp Desktop).
+    for backend, device in (("obs", None), ("unitycapture", args.device)):
+        try:
+            cam_ctx = pyvirtualcam.Camera(
+                width=args.width,
+                height=args.height,
+                fps=args.fps,
+                fmt=pyvirtualcam.PixelFormat.RGBA,
+                backend=backend,
+                device=device,
+            )
+            print(f"Using virtual camera backend: {backend}", flush=True)
+            break
+        except Exception as err:
+            print(f"Backend {backend} unavailable ({err})", flush=True)
+
+    if cam_ctx is None:
+        print("No DirectShow virtual camera backend available; running MF mailbox feeder only.", flush=True)
         try:
             while not stop_reader.is_set():
                 with latest_lock:
@@ -230,7 +238,7 @@ def main():
 
     with cam_ctx as cam:
         print(f"Virtual camera active as: {cam.device}", flush=True)
-        print("Zoom/Telegram/Discord should now be able to select this as a camera.", flush=True)
+        print("Calling apps should now be able to select this as a camera.", flush=True)
         cam.send(latest_frame)
 
         while not stop_reader.is_set():

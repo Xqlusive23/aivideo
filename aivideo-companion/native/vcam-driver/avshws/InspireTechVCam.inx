@@ -1,0 +1,99 @@
+;/*++
+;
+; InspireTech Camera virtual capture driver INF.
+;
+; Based on the Microsoft AVStream Simulated Hardware Sample (MS-PL).
+; See LICENSE-MS-PL.txt in the parent directory.
+;
+;--*/
+
+[Version]
+signature="$WINDOWS NT$"
+Class=Media
+ClassGuid={4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider=%ProviderName%
+CatalogFile=InspireTechVCam.cat
+DriverVer=01/01/2026,1.0.0.0
+PnpLockdown=1
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+InspireTechVCam.sys=1
+
+[DestinationDirs]
+DefaultDestDir=13
+InspireTechVCam.CopyList=13
+
+[InspireTechVCam.CopyList]
+InspireTechVCam.sys
+
+[Manufacturer]
+%ManufacturerName%=InspireTech,NTamd64.10.0...16299
+
+[InspireTech.NTamd64.10.0...16299]
+%InspireTechVCam.DeviceDesc%=InspireTechVCam.Device,InspireTechVCam
+
+[InspireTechVCam.Device]
+Include=ks.inf,kscaptur.inf
+Needs=Stream.Registration,KS.Registration,KSCAPTUR.Registration.NT
+AddReg=InspireTechVCam.AddReg
+CopyFiles=InspireTechVCam.CopyList
+
+[InspireTechVCam.AddReg]
+HKR,,PageOutWhenUnopened,3,01
+HKR,,DontSuspendIfStreamsAreRunning,3,01
+
+;---------------------------------------------------------------
+;                I n t e r f a c e s
+;---------------------------------------------------------------
+
+[InspireTechVCam.Device.Interfaces]
+AddInterface=%KSCATEGORY_CAPTURE%,"GLOBAL",VideoCapture.Interface.NT,
+AddInterface=%KSCATEGORY_VIDEO%,"GLOBAL",VideoCapture.Interface.NT,
+AddInterface=%KSCATEGORY_VIDEO_CAMERA%,"GLOBAL",VideoCapture.Interface.NT,
+
+[VideoCapture.Interface.NT]
+AddReg=VideoCapture.AddReg
+
+[VideoCapture.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%InspireTechVCam.Reader.FriendlyName%
+
+;---------------------------------------------------------------
+;                S e r v i c e s
+;---------------------------------------------------------------
+
+[InspireTechVCam.Device.Services]
+AddService=InspireTechVCam,0x00000002,InspireTechVCam.ServiceInstall
+
+[InspireTechVCam.ServiceInstall]
+DisplayName=%InspireTechVCam.DeviceDesc%
+ServiceType=%SERVICE_KERNEL_DRIVER%
+StartType=%SERVICE_DEMAND_START%
+ErrorControl=%SERVICE_ERROR_NORMAL%
+ServiceBinary=%13%\InspireTechVCam.sys
+
+;---------------------------------------------------------------
+;                S t r i n g s
+;---------------------------------------------------------------
+
+[Strings]
+; non-localizable
+Proxy.CLSID="{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
+KSCATEGORY_CAPTURE="{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_VIDEO="{6994AD05-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_VIDEO_CAMERA="{E5323777-F976-4f5b-9B55-B94699C46E44}"
+
+SERVICE_KERNEL_DRIVER=1
+SERVICE_DEMAND_START=3
+SERVICE_ERROR_NORMAL=1
+REG_DWORD=0x00010001
+
+;localizable
+ProviderName="InspireTech"
+ManufacturerName="InspireTech"
+InspireTechVCam.DeviceDesc="InspireTech Camera"
+InspireTechVCam.Reader.FriendlyName="InspireTech Camera"
+DiskName="InspireTech Camera Driver"

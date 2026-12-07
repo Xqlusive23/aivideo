@@ -2,7 +2,7 @@ const { app } = require("electron");
 const fs = require("fs");
 const path = require("path");
 
-const VIRTUAL_CAMERA_NAME = "InspireTech Camera";
+const VIRTUAL_CAMERA_NAME = "OBS Virtual Camera";
 const VIRTUAL_MIC_INPUT_HINT = "CABLE Input";
 const VIRTUAL_MIC_OUTPUT_NAME = "CABLE Output (VB-Audio Virtual Cable)";
 
@@ -44,13 +44,17 @@ function getAppUrl() {
 }
 
 function getFeederCommand() {
+  const pythonBin = process.env.INSPIRETECH_PYTHON || "python";
+  const scriptPath = path.join(__dirname, "virtualcam_feeder.py");
+  if (isDevMode() && fs.existsSync(scriptPath)) {
+    return { command: pythonBin, args: [scriptPath], usePython: true };
+  }
+
   const packagedExe = getResourcePath("feeder", "virtualcam_feeder.exe");
   if (fs.existsSync(packagedExe)) {
     return { command: packagedExe, args: [], usePython: false };
   }
 
-  const pythonBin = process.env.INSPIRETECH_PYTHON || "python";
-  const scriptPath = path.join(__dirname, "virtualcam_feeder.py");
   if (fs.existsSync(scriptPath)) {
     return { command: pythonBin, args: [scriptPath], usePython: true };
   }
@@ -59,13 +63,17 @@ function getFeederCommand() {
 }
 
 function getAudioFeederCommand() {
+  const pythonBin = process.env.INSPIRETECH_PYTHON || "python";
+  const scriptPath = path.join(__dirname, "audio_feeder.py");
+  if (isDevMode() && fs.existsSync(scriptPath)) {
+    return { command: pythonBin, args: [scriptPath], usePython: true };
+  }
+
   const packagedExe = getResourcePath("feeder", "audio_feeder.exe");
   if (fs.existsSync(packagedExe)) {
     return { command: packagedExe, args: [], usePython: false };
   }
 
-  const pythonBin = process.env.INSPIRETECH_PYTHON || "python";
-  const scriptPath = path.join(__dirname, "audio_feeder.py");
   if (fs.existsSync(scriptPath)) {
     return { command: pythonBin, args: [scriptPath], usePython: true };
   }

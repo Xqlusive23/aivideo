@@ -1,0 +1,20 @@
+//+-------------------------------------------------------------------------
+//
+//  InspireTech Camera virtual capture driver
+//
+//  Based on the Microsoft AVStream Simulated Hardware Sample (MS-PL).
+//  See LICENSE-MS-PL.txt in the parent directory.
+//
+//--------------------------------------------------------------------------
+
+#include <windows.h>
+
+#include <ntverp.h>
+
+#define VER_FILETYPE                VFT_DRV
+#define VER_FILESUBTYPE             VFT2_UNKNOWN
+#define VER_FILEDESCRIPTION_STR     "InspireTech Camera Virtual Capture Driver"
+#define VER_INTERNALNAME_STR        "InspireTechVCam.sys"
+#define VER_ORIGINALFILENAME_STR    "InspireTechVCam.sys"
+
+#include "common.ver"
