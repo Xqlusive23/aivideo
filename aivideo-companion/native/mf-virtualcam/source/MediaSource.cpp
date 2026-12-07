@@ -87,6 +87,7 @@ STDMETHODIMP MediaSource::Stop() {
 }
 
 // IMFMediaSourceEx
+STDMETHODIMP MediaSource::SetMediaType(DWORD /*dwStreamID*/, IMFMediaType* /*pMediaType*/) { return E_NOTIMPL; }
 STDMETHODIMP MediaSource::GetSourceAttributes(IMFAttributes** ppAttributes) { RETURN_HR_IF_NULL(E_POINTER, ppAttributes); winrt::slim_lock_guard lock(_lock); RETURN_IF_FAILED(QueryInterface(IID_PPV_ARGS(ppAttributes))); return S_OK; }
 STDMETHODIMP MediaSource::GetStreamAttributes(DWORD dwStreamIdentifier, IMFAttributes** ppAttributes) { RETURN_HR_IF_NULL(E_POINTER, ppAttributes); *ppAttributes = nullptr; winrt::slim_lock_guard lock(_lock); auto index = GetStreamIndexById(dwStreamIdentifier); RETURN_HR_IF(E_FAIL, index < 0); RETURN_HR(_streams[index].copy_to(ppAttributes)); }
 STDMETHODIMP MediaSource::SetD3DManager(IUnknown* pManager) { WINTRACE(L"MediaSource::SetD3DManager %p", pManager); RETURN_HR_IF_NULL(E_POINTER, pManager); for (DWORD i = 0; i < _streams.size(); i++) { RETURN_IF_FAILED(_streams[i]->SetD3DManager(pManager)); } return S_OK; }

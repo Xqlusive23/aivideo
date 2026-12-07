@@ -8,7 +8,6 @@
 #include "Activator.h"
 
 HMODULE _hModule;
-extern GUID CLSID_VCam;
 
 static void EnsureEveryoneReadAccess(const std::wstring& path) {
     std::wstring cmd = L"icacls \"" + path + L"\" /grant *S-1-5-32-545:(RX) /C >nul 2>nul";

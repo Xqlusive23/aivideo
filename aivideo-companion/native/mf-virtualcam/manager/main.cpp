@@ -1,6 +1,7 @@
 #include <windows.h>
 #include <mfapi.h>
 #include <mfvirtualcamera.h>
+#include <mferror.h>
 #include <string>
 #include <iostream>
 
