@@ -142,6 +142,7 @@ class DroidCamWriter:
         self._map_key = None
         self._col = None
         self._row = None
+        self._lock = threading.Lock()
 
     def open(self):
         if self.view:
@@ -267,21 +268,22 @@ class DroidCamWriter:
         return out
 
     def write(self, frame_rgba: bytes, src_w: int, src_h: int):
-        if not self.view and not self.open():
-            return False
-        try:
-            self.k32.ResetEvent(self.write_event)
-            ready = self.k32.WaitForSingleObject(self.read_event, 5) == 0
-            if not ready:
-                self.k32.SetEvent(self.write_event)
+        with self._lock:
+            if not self.view and not self.open():
                 return False
-            yuyv = self._rgba_to_yuyv(frame_rgba, src_w, src_h)
-            dest = (ctypes.c_ubyte * len(yuyv)).from_address(self.view + DC_HEADER_SIZE)
-            dest[:] = yuyv
-            self.k32.SetEvent(self.write_event)
-            return True
-        except Exception:
-            return False
+            try:
+                self.k32.ResetEvent(self.write_event)
+                ready = self.k32.WaitForSingleObject(self.read_event, 5) == 0
+                if not ready:
+                    self.k32.SetEvent(self.write_event)
+                    return False
+                yuyv = self._rgba_to_yuyv(frame_rgba, src_w, src_h)
+                dest = (ctypes.c_ubyte * len(yuyv)).from_address(self.view + DC_HEADER_SIZE)
+                dest[:] = yuyv
+                self.k32.SetEvent(self.write_event)
+                return True
+            except Exception:
+                return False
 
     def close(self):
         for name in ('write_event','read_event'):
@@ -363,9 +365,6 @@ def main():
 
                 frame = np.frombuffer(payload, dtype=np.uint8).reshape((args.height, args.width, 4)).copy()
                 frame[:, :, 3] = 255
-                rgba = frame.tobytes()
-                mf.write(rgba, args.width, args.height)
-                droidcam.write(rgba, args.width, args.height)
                 with latest_lock:
                     latest_frame = frame
         finally:
@@ -420,8 +419,9 @@ def main():
             try:
                 cam.send(frame)
                 rgba = frame.tobytes()
-                mf.write(rgba, args.width, args.height)
+                # Feed DroidCam/MF from the same paced loop to avoid cross-thread races/glitches.
                 droidcam.write(rgba, args.width, args.height)
+                mf.write(rgba, args.width, args.height)
                 cam.sleep_until_next_frame()
             except Exception as err:
                 print(f"sender stopped: {err}", flush=True)
