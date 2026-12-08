@@ -192,8 +192,33 @@ function copyDirRecursive(src, dest) {
   }
 }
 
+async function getDroidCamCameraName() {
+  try {
+    const q = await runPowerShell(`
+      $dev = Get-PnpDevice -Class Camera,Media -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'OK' -and $_.FriendlyName -match 'IMSI-TECH HUB|InspireTech Camera|DroidCam Video' } | Select-Object -First 1 -ExpandProperty FriendlyName;
+      if (-not $dev) { $dev = Get-PnpDevice -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'OK' -and $_.FriendlyName -match 'IMSI-TECH HUB|InspireTech Camera' } | Select-Object -First 1 -ExpandProperty FriendlyName }
+      if ($dev) { $dev } else { '' }
+    `);
+    const name = (q || '').trim();
+    return name || null;
+  } catch {
+    return null;
+  }
+}
+
 async function isVirtualCameraInstalled() {
-  // Prefer OBS Virtual Camera (works on Windows 10 & 11, incl. WhatsApp Desktop).
+  // Prefer DroidCam virtual camera driver (works with WhatsApp Desktop on Win10/11; same as imsi-tech).
+  const droidName = await getDroidCamCameraName();
+  if (droidName) return true;
+  try {
+    const q = await runPowerShell(`
+      $svc = Get-Service -Name 'droidvcam0_vid0' -ErrorAction SilentlyContinue;
+      if ($svc) { 'true' } else { 'false' }
+    `);
+    if (q.includes("true")) return true;
+  } catch {}
+
+  // OBS Virtual Camera (DirectShow; works in many apps, but WhatsApp Desktop on Win10 may not see it).
   const obsDll = path.join(
     process.env["ProgramFiles"] || "C:\\Program Files",
     "obs-studio",
@@ -682,6 +707,7 @@ async function getSetupStatus() {
   const mfCameraSupported = isWindows11MfSupported();
   const skipVirtualAudio = Boolean(state.skipVirtualAudio);
 
+  const droidCamName = await getDroidCamCameraName().catch(() => null);
   return {
     cameraInstalled,
     audioInstalled,
@@ -693,7 +719,8 @@ async function getSetupStatus() {
     vbCableBundled,
     unityCaptureBundled,
     obsCameraInstalled,
-    virtualCameraName: VIRTUAL_CAMERA_NAME,
+    droidCamInstalled: Boolean(droidCamName),
+    virtualCameraName: droidCamName || VIRTUAL_CAMERA_NAME,
     manualCameraInstallBat: "Install OBS Studio (includes OBS Virtual Camera): https://obsproject.com/",
     manualVbCableInstaller: getVbCableInstaller(getVbCableBundleDir()),
   };

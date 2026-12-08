@@ -2,7 +2,7 @@ const { app } = require("electron");
 const fs = require("fs");
 const path = require("path");
 
-const VIRTUAL_CAMERA_NAME = "OBS Virtual Camera";
+const VIRTUAL_CAMERA_NAME = "InspireTech Camera";
 const VIRTUAL_MIC_INPUT_HINT = "CABLE Input";
 const VIRTUAL_MIC_OUTPUT_NAME = "CABLE Output (VB-Audio Virtual Cable)";
 
