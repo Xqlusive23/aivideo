@@ -3358,13 +3358,15 @@ export default function App() {
       if (activeLabel) {
         selectedVideoDeviceLabelRef.current = activeLabel;
       }
-      await refreshMediaDevices();
+      if (!isMobileWebStudio) {
+        await refreshMediaDevices();
+      }
       setMobileCameraPrimed(true);
       setStatus("DEVICE READY // AWAITING DISPATCH");
       return true;
     } catch (err) {
       console.error("Camera access failed:", err);
-      const reason = err?.name ? `${err.name}${err.message ? ` — ${err.message}` : ""}` : (err?.message || "unknown error");
+      const reason = err?.name ? `${err.name}${err.message ? ` �?" ${err.message}` : ""}` : (err?.message || "unknown error");
       setStatus(`HARDWARE ERROR: ${reason}`);
       return false;
     }
@@ -3693,8 +3695,6 @@ export default function App() {
 
   const startViduSession = async () => {
     if (!selectedFile) throw new Error("Choose a reference image first.");
-    setStatus("CHECKING VIDU CONFIG...");
-    await assertViduConfigured();
 
     const activeScene = backgroundChangerAccess && activeBackgroundSceneId
       ? BACKGROUND_SCENES.find((scene) => scene.id === activeBackgroundSceneId) || null
@@ -3706,17 +3706,18 @@ export default function App() {
       stopLocalVideoStream();
     }
 
+    setStatus(activeScene ? "PREPARING SCENE..." : "PREPARING REFERENCE...");
+    const configPromise = assertViduConfigured();
     let imageUrl;
     let editingType = "subject_replacement";
     if (activeScene) {
-      setStatus("PREPARING SCENE FOR VIDU...");
       imageUrl = await getSceneCompositeDataUri(activeScene);
       editingType = "subject_replacement";
     } else {
-      setStatus("PREPARING REFERENCE FOR VIDU...");
       imageUrl = await getReferenceDataUri(selectedFile);
       editingType = useReferenceBackground ? "background_replacement" : "subject_replacement";
     }
+    await configPromise;
 
     if (outputVideoRef.current) {
       outputVideoRef.current.srcObject = null;
