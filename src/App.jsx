@@ -8,6 +8,9 @@ import {
   TelegramConnectWorkspace,
   ExternalCallAppWorkspace,
 } from "./CallAppsWorkspace.jsx";
+import WhatsAppWorkspace from "./WhatsAppWorkspace.jsx";
+import SignalWorkspace from "./SignalWorkspace.jsx";
+import ZoomWorkspace from "./ZoomWorkspace.jsx";
 import { telegramApi } from "./telegram.js";
 import "./telegramChat.css";
 import { LogoLockup } from "./Logo.jsx";
@@ -590,6 +593,15 @@ export default function App() {
   const suppressMobileTheaterRef = useRef(false);
   const lastTransformFailRef = useRef("");
   const [referenceHoldVisible, setReferenceHoldVisible] = useState(false);
+  const [, setWhatsappStatus] = useState(null);
+  const [whatsappConnected, setWhatsappConnected] = useState(false);
+  const [whatsappCall, setWhatsappCall] = useState(null);
+  const [whatsappRemoteReady, setWhatsappRemoteReady] = useState(false);
+  const whatsappCallVideoRef = useRef(null);
+  const whatsappRemoteImgRef = useRef(null);
+  const whatsappRemoteUrlRef = useRef("");
+  const [, setSignalStatus] = useState(null);
+  const [signalConnected, setSignalConnected] = useState(false);
   const referenceRevealTimerRef = useRef(null);
   const elapsedSecondsRef = useRef(0);
   const [status, setStatus] = useState("SYSTEM STANDBY");
@@ -4304,6 +4316,235 @@ export default function App() {
     if (outputStream) video.play?.().catch(() => {});
   }, [outputStream, isMobileWebStudio, mobileWorkspace, mobileOutputFocus]);
 
+  // === WhatsApp native status & calls ===
+  const loadWhatsappStatus = useCallback(async () => {
+    if (!accessToken) return;
+    try {
+      const data = await telegramApi("/api/whatsapp/status", { token: accessToken });
+      setWhatsappStatus(data);
+      setWhatsappConnected(Boolean(data?.connected));
+    } catch { /* sidecar may still be bootstrapping */ }
+  }, [accessToken]);
+
+  const loadSignalStatus = useCallback(async () => {
+    if (!accessToken) return;
+    try {
+      const data = await telegramApi("/api/signal/status", { token: accessToken });
+      setSignalStatus(data);
+      setSignalConnected(Boolean(data?.connected));
+    } catch { /* sidecar may still be bootstrapping */ }
+  }, [accessToken]);
+
+  useEffect(() => {
+    if (!accessToken || !isMobileWebStudio) return;
+    void loadWhatsappStatus();
+    void loadSignalStatus();
+  }, [accessToken, isMobileWebStudio, mobileWorkspace, loadWhatsappStatus, loadSignalStatus]);
+
+  const endWhatsappCall = useCallback(async () => {
+    try {
+      await telegramApi("/api/whatsapp/call/end", { token: accessToken, method: "POST", body: { reason: "user_end" } });
+    } catch { /* ignore */ }
+    suppressMobileTheaterRef.current = false;
+    stopTransformationRef.current?.();
+    setWhatsappCall(null);
+  }, [accessToken]);
+
+  const startWhatsappCall = async (chat) => {
+    const contact = chat?.id ? { id: chat.id, name: chat.name || "WhatsApp contact" } : null;
+    if (!contact) { setCallAppError("Pick a contact first."); return; }
+    if (!selectedFile) { setCallAppError("Select a reference image in Studio first."); return; }
+    setCallAppError("");
+    setTelegramChatBusy(true);
+    suppressMobileTheaterRef.current = true;
+    try {
+      if (mobileOutputFocus) await exitOutputTheater();
+      if (whatsappCall) await endWhatsappCall();
+      suppressMobileTheaterRef.current = true;
+      setWhatsappCall({ contact, status: "starting", statusText: "Starting live transformation..." });
+      const callStart = telegramApi("/api/whatsapp/call/start", {
+        token: accessToken,
+        method: "POST",
+        body: { chatId: contact.id },
+      });
+      const transformStart = !isRunningRef.current ? startTransformation() : Promise.resolve();
+      await callStart;
+      setWhatsappCall((prev) => (prev ? { ...prev, status: "ringing", statusText: "Ringing on WhatsApp..." } : prev));
+      await transformStart;
+      if (!isRunningRef.current) {
+        throw new Error(lastTransformFailRef.current
+          ? `Live transformation did not start: ${lastTransformFailRef.current}`
+          : "Live transformation did not start.");
+      }
+    } catch (e) {
+      const msg = e?.message || "Could not start WhatsApp call.";
+      setCallAppError(msg);
+      try { await telegramApi("/api/whatsapp/call/end", { token: accessToken, method: "POST", body: { reason: msg } }); } catch { /* ignore */ }
+      stopTransformationRef.current?.();
+      setWhatsappCall(null);
+      suppressMobileTheaterRef.current = false;
+    } finally {
+      setTelegramChatBusy(false);
+    }
+  };
+
+  const hasActiveWhatsappCall = Boolean(whatsappCall);
+  useEffect(() => {
+    if (!hasActiveWhatsappCall || !accessToken) return undefined;
+    let cancelled = false;
+    let terminal = false;
+    const labels = {
+      ringing: "Ringing on WhatsApp...",
+      active: "Live transformation",
+      ended: "Call ended",
+      declined: "Call declined",
+      busy: "Contact is busy",
+      missed: "No answer",
+      error: "Call failed",
+    };
+    const poll = async () => {
+      if (cancelled || terminal) return;
+      try {
+        const data = await telegramApi("/api/whatsapp/call/status", { token: accessToken });
+        if (cancelled) return;
+        const st = data?.call?.status || "ringing";
+        const detail = st === "error" && data?.call?.error ? data.call.error : labels[st] || "Ringing on WhatsApp...";
+        setWhatsappCall((prev) => (prev ? { ...prev, status: st, statusText: detail } : prev));
+        if (["ended", "declined", "busy", "missed", "error"].includes(st)) {
+          terminal = true;
+          suppressMobileTheaterRef.current = false;
+          if (st === "error") setCallAppError(detail);
+          stopTransformationRef.current?.();
+          window.setTimeout(() => setWhatsappCall(null), st === "error" ? 5000 : 3200);
+        }
+      } catch { /* keep polling */ }
+    };
+    void poll();
+    const id = window.setInterval(poll, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [hasActiveWhatsappCall, accessToken]);
+
+  const isWhatsappCallFeeding = Boolean(whatsappCall && !["ended", "declined", "busy", "missed", "error"].includes(whatsappCall.status));
+  useEffect(() => {
+    if (!isWhatsappCallFeeding || !accessToken) {
+      if (whatsappRemoteUrlRef.current) {
+        URL.revokeObjectURL(whatsappRemoteUrlRef.current);
+        whatsappRemoteUrlRef.current = "";
+      }
+      if (whatsappRemoteImgRef.current) whatsappRemoteImgRef.current.removeAttribute("src");
+      setWhatsappRemoteReady(false);
+      return undefined;
+    }
+    let cancelled = false;
+    let inFlight = false;
+    let shown = false;
+    const initialImg = whatsappRemoteImgRef.current;
+    const poll = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 5000);
+      try {
+        const res = await fetch(`${LEDGER_URL}/api/whatsapp/call/remote-frame`, {
+          headers: { "X-Access-Token": normalizeAccessToken(accessToken), "X-Client-Platform": "mobile" },
+          signal: controller.signal,
+        });
+        if (!res.ok || res.status === 204 || cancelled) return;
+        const blob = await res.blob();
+        if (!blob || blob.size === 0 || cancelled) return;
+        const url = URL.createObjectURL(blob);
+        if (whatsappRemoteImgRef.current) whatsappRemoteImgRef.current.src = url;
+        if (whatsappRemoteUrlRef.current) URL.revokeObjectURL(whatsappRemoteUrlRef.current);
+        whatsappRemoteUrlRef.current = url;
+        if (!shown) { shown = true; setWhatsappRemoteReady(true); }
+      } catch { /* keep polling */ } finally {
+        window.clearTimeout(timeoutId);
+        inFlight = false;
+      }
+    };
+    const id = window.setInterval(poll, 200);
+    void poll();
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+      if (whatsappRemoteUrlRef.current) {
+        URL.revokeObjectURL(whatsappRemoteUrlRef.current);
+        whatsappRemoteUrlRef.current = "";
+      }
+      if (initialImg) initialImg.removeAttribute("src");
+    };
+  }, [isWhatsappCallFeeding, accessToken]);
+
+  useEffect(() => {
+    if (!isWhatsappCallFeeding || !accessToken) return undefined;
+    let cancelled = false;
+    let sending = false;
+    const canvas = document.createElement("canvas");
+    canvas.width = 540;
+    canvas.height = 960;
+    const ctx = canvas.getContext("2d", { alpha: false });
+    const pushFrame = () => {
+      if (cancelled || sending || !ctx) return;
+      const callVideo = whatsappCallVideoRef.current;
+      const video = callVideo && callVideo.readyState >= 2 && callVideo.videoWidth > 0
+        ? callVideo
+        : (outputCaptureVideoRef.current || outputVideoRef.current);
+      if (!video || video.readyState < 2 || !video.videoWidth) return;
+      sending = true;
+      try {
+        drawVideoFrame(ctx, video, canvas.width, canvas.height, "cover", { fast: true });
+      } catch {
+        sending = false;
+        return;
+      }
+      canvas.toBlob((blob) => {
+        if (cancelled || !blob || blob.size === 0) { sending = false; return; }
+        const controller = new AbortController();
+        const timeoutId = window.setTimeout(() => controller.abort(), 4000);
+        fetch(`${LEDGER_URL}/api/whatsapp/call/frame`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "image/jpeg",
+            "X-Access-Token": normalizeAccessToken(accessToken),
+            "X-Client-Platform": "mobile",
+          },
+          body: blob,
+          signal: controller.signal,
+        }).catch(() => {}).finally(() => {
+          window.clearTimeout(timeoutId);
+          sending = false;
+        });
+      }, "image/jpeg", 0.72);
+    };
+    const id = window.setInterval(pushFrame, 66);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [isWhatsappCallFeeding, accessToken]);
+
+  useEffect(() => {
+    if (!isWhatsappCallFeeding || outputStream) return undefined;
+    const id = window.setInterval(() => {
+      const s = outputCaptureVideoRef.current?.srcObject || null;
+      if (s) setOutputStream(s);
+    }, 200);
+    return () => window.clearInterval(id);
+  }, [isWhatsappCallFeeding, outputStream]);
+
+  const hasWhatsappCallOverlay = Boolean(whatsappCall && !whatsappCall.minimized);
+  useEffect(() => {
+    const video = whatsappCallVideoRef.current;
+    if (!video || !hasWhatsappCallOverlay) return;
+    const stream = outputStream || outputCaptureVideoRef.current?.srcObject || null;
+    if (stream && !outputStream) setOutputStream(stream);
+    if (video.srcObject !== stream) video.srcObject = stream;
+    if (stream) video.play?.().catch(() => {});
+  }, [outputStream, hasWhatsappCallOverlay]);
+
   const startTransformation = async () => {
     // isRunning is React state — it doesn't update synchronously, so a fast
     // double-click can fire this twice before the Start button visually
@@ -5478,6 +5719,8 @@ export default function App() {
             <CallAppsDirectory
               apps={MOBILE_CURATED_CALL_APPS}
               telegramConnected={telegramConnected}
+              whatsappConnected={whatsappConnected}
+              signalConnected={signalConnected}
               isRunning={isRunning}
               selectedFile={selectedFile}
               onSelectApp={(app) => {
@@ -5625,6 +5868,29 @@ export default function App() {
 
                   </>
                 )
+              ) : selectedCallApp.packageName === "com.whatsapp" ? (
+                <WhatsAppWorkspace
+                  accessToken={accessToken}
+                  onStartCall={(chat) => void startWhatsappCall(chat)}
+                  onStatusChange={(st) => { setWhatsappStatus(st); if (st) setWhatsappConnected(Boolean(st.connected)); }}
+                  onBack={() => { setCallAppError(""); openMobileTab("apps"); }}
+                />
+              ) : selectedCallApp.packageName === "org.thoughtcrime.securesms" ? (
+                <SignalWorkspace
+                  accessToken={accessToken}
+                  onStatusChange={(st) => { setSignalStatus(st); if (st) setSignalConnected(Boolean(st.connected)); }}
+                  onBack={() => { setCallAppError(""); openMobileTab("apps"); }}
+                />
+              ) : selectedCallApp.packageName === "us.zoom.videomeetings" ? (
+                <ZoomWorkspace
+                  accessToken={accessToken}
+                  isRunning={isRunning}
+                  selectedFile={selectedFile}
+                  imagePreview={imagePreview}
+                  onStartTransformation={() => startTransformation()}
+                  getOutputVideoElement={() => outputCaptureVideoRef.current || outputVideoRef.current}
+                  onBack={() => { setCallAppError(""); openMobileTab("apps"); }}
+                />
               ) : (
                 <ExternalCallAppWorkspace
                   app={selectedCallApp}
@@ -6357,6 +6623,44 @@ export default function App() {
           </div>
           <button type="button" className="itc-btn itc-btn-stop itc-tg-call-end" onClick={() => void endTelegramCall()}>
             {["ended", "declined", "busy", "missed", "error"].includes(telegramCall.status) ? "Close" : "End call"}
+          </button>
+        </div>
+      </div>
+    )}
+    {whatsappCall && !whatsappCall.minimized && (
+      <div className="itc-tg-call-screen">
+        <div className="itc-tg-call-blank" />
+        <video
+          ref={whatsappCallVideoRef}
+          autoPlay
+          playsInline
+          muted
+          className="itc-tg-call-image"
+          style={{ display: outputStream ? "block" : "none" }}
+        />
+        <div className="itc-tg-call-top">
+          <span className="itc-tg-avatar itc-wa-avatar" style={{ background: "#00a884" }}>{(whatsappCall.contact?.name || "?").charAt(0)}</span>
+          <div className="itc-tg-header-meta">
+            <div className="itc-tg-chat-name">{whatsappCall.contact?.name}</div>
+            <div className="itc-tg-chat-sub">{whatsappCall.statusText || "Ringing on WhatsApp..."}</div>
+          </div>
+        </div>
+        <div className="itc-tg-pip">
+          <img ref={whatsappRemoteImgRef} alt="Recipient camera" style={{ display: whatsappRemoteReady ? "block" : "none" }} />
+          {!whatsappRemoteReady && (
+            <div className="itc-tg-pip-empty">
+              <span className="itc-tg-avatar itc-tg-avatar-lg">{(whatsappCall.contact?.name || "?").charAt(0)}</span>
+            </div>
+          )}
+          <span className="itc-tg-pip-label">{whatsappCall.contact?.name || "Recipient"}</span>
+        </div>
+        <div className="itc-tg-call-bottom">
+          <div className="itc-tg-call-ref">
+            <span>{whatsappCall.statusText || "WhatsApp video call"}</span>
+          </div>
+          {callAppError && <div className="itc-call-share-error" style={{ marginBottom: 8 }}>{callAppError}</div>}
+          <button type="button" className="itc-btn itc-btn-stop itc-tg-call-end" onClick={() => void endWhatsappCall()}>
+            {["ended", "declined", "busy", "missed", "error"].includes(whatsappCall.status) ? "Close" : "End call"}
           </button>
         </div>
       </div>

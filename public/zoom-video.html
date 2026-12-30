@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Zoom Character Session</title>
+    <style>
+      html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #090d18; overflow: hidden; color: #e2e8f0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      video-player-container { position: fixed; inset: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); align-content: center; gap: 10px; padding: 48px 12px 16px; box-sizing: border-box; background: #090d18; }
+      video-player-container > * { width: 100%; aspect-ratio: 16 / 9; background: #000; border-radius: 12px; overflow: hidden; }
+      #bar { position: fixed; top: 0; left: 0; right: 0; height: 40px; display: flex; align-items: center; gap: 8px; padding: 0 14px; font-size: 12px; color: #93c5fd; background: rgba(11, 17, 32, 0.92); z-index: 20; }
+      #dot { width: 8px; height: 8px; border-radius: 50%; background: #f59e0b; }
+      #dot.live { background: #22c55e; }
+    </style>
+  </head>
+  <body>
+    <div id="bar"><span id="dot"></span><span id="label">Connecting to Zoom Video SDK…</span></div>
+    <video-player-container id="videoContainer"></video-player-container>
+
+    <script src="./vendor/zoom/zoom-video-2.6.10.min.js"></script>
+    <script>
+      (function () {
+        var params = new URLSearchParams(window.location.search);
+        var parentOrigin = params.get("origin") || (document.referrer ? new URL(document.referrer).origin : window.location.origin);
+        var client = null;
+        var stream = null;
+        var processor = null;
+        var container = document.getElementById("videoContainer");
+        var attached = {};
+        var starting = false;
+        var active = false;
+
+        var QUALITY_360 = 2; // VideoQuality.Video_360P
+
+        function post(msg) {
+          try { window.parent.postMessage(Object.assign({ source: "inspiretech-zoom-bridge" }, msg), parentOrigin); } catch (e) {}
+        }
+
+        function setStatus(status, message) {
+          var dot = document.getElementById("dot");
+          var label = document.getElementById("label");
+          if (dot) dot.classList.toggle("live", status === "joined");
+          if (label && message) label.textContent = message;
+          post({ type: "status", status: status, message: message || "" });
+        }
+
+        function attachUser(userId) {
+          if (!stream || !userId || attached[userId]) return;
+          attached[userId] = true;
+          Promise.resolve(stream.attachVideo(userId, QUALITY_360))
+            .then(function (el) {
+              if (el && el.nodeType === 1 && el.parentNode !== container) {
+                container.appendChild(el);
+              } else if (!el || el.nodeType !== 1) {
+                delete attached[userId];
+              }
+            })
+            .catch(function () { delete attached[userId]; });
+        }
+
+        function detachUser(userId) {
+          if (!stream || !userId) return;
+          delete attached[userId];
+          Promise.resolve(stream.detachVideo(userId))
+            .then(function (els) {
+              if (!els) return;
+              var list = Array.isArray(els) ? els : [els];
+              list.forEach(function (el) { try { if (el && el.remove) el.remove(); } catch (e) {} });
+            })
+            .catch(function () {});
+        }
+
+        function bindStreamEvents() {
+          client.on("peer-video-state-change", function (payload) {
+            var p = payload || {};
+            if (p.action === "Start") attachUser(p.userId);
+            else if (p.action === "Stop") detachUser(p.userId);
+          });
+          client.on("user-added", function (payload) {
+            var users = (payload && payload.users) || (Array.isArray(payload) ? payload : payload ? [payload] : []);
+            users.forEach(function (u) { if (u && u.userId) attachUser(u.userId); });
+          });
+          client.on("user-removed", function (payload) {
+            var users = (payload && payload.users) || (Array.isArray(payload) ? payload : payload ? [payload] : []);
+            users.forEach(function (u) { if (u && u.userId) detachUser(u.userId); });
+          });
+          client.on("connection-change", function (payload) {
+            var state = String((payload && payload.state) || "").toLowerCase();
+            if (state.indexOf("fail") !== -1 || state.indexOf("close") !== -1) {
+              setStatus("error", "Zoom session connection ended or failed.");
+            }
+          });
+        }
+
+        async function startSession(d) {
+          if (starting || active) return;
+          starting = true;
+          try {
+            var sdk = window.WebVideoSDK && window.WebVideoSDK.default;
+            if (!sdk) throw new Error("Zoom Video SDK script did not load.");
+            client = sdk.createClient();
+            await client.init("en-US", "Global", { patchJsMedia: true });
+            await client.join(d.topic, d.signature, d.userName || "InspireTech User", d.password || "");
+            stream = client.getMediaStream();
+            bindStreamEvents();
+
+            // Attach everyone already in session (except self handled below after startVideo)
+            var users = [];
+            try { users = client.getUsers() || []; } catch (e) {}
+            users.forEach(function (u) { if (u && u.userId) attachUser(u.userId); });
+
+            // Register and add our custom character VideoProcessor BEFORE starting video
+            // so our character stream is what gets encoded and sent, not the webcam.
+            var processorSupported = false;
+            try { processorSupported = stream.isSupportVideoProcessor && stream.isSupportVideoProcessor(); } catch (e) { processorSupported = false; }
+            if (processorSupported) {
+              var procUrl = new URL("./zoom-video-processor.js", window.location.href).href;
+              processor = await stream.createProcessor({ name: "inspiretech-character", type: "video", url: procUrl });
+              await stream.addProcessor(processor);
+            } else {
+              setStatus("warning", "Video processor not supported here — using standard camera.");
+            }
+
+            await stream.startVideo();
+            var selfId = client.getCurrentUserInfo().userId;
+            attachUser(selfId);
+
+            active = true;
+            starting = false;
+            setStatus("joined", processorSupported
+              ? "Zoom character stream live — sending your live transformation."
+              : "Joined Zoom session (camera mode).");
+          } catch (err) {
+            starting = false;
+            active = false;
+            setStatus("error", (err && (err.message || err.reason || String(err))) || "Could not join Zoom session.");
+          }
+        }
+
+        window.addEventListener("message", function (e) {
+          if (e.origin !== parentOrigin) return;
+          var d = e.data || {};
+          if (d.source !== "inspiretech-zoom-host") return;
+
+          if (d.type === "start") {
+            startSession(d);
+          } else if (d.type === "character_frame") {
+            var frame = d.frame || d.bitmap;
+            if (!frame) return;
+            if (processor && processor.port) {
+              try {
+                processor.port.postMessage({ cmd: "character_frame", frame: frame }, [frame]);
+                return;
+              } catch (err) {}
+            }
+            try { frame.close(); } catch (err) {}
+          } else if (d.type === "toggleAudio") {
+            if (!stream) return;
+            if (d.enabled) {
+              Promise.resolve(stream.startAudio()).then(function () { post({ type: "audio", enabled: true }); }).catch(function (err) { post({ type: "error", message: String(err && err.message || err) }); });
+            } else {
+              Promise.resolve(stream.muteAudio()).then(function () { post({ type: "audio", enabled: false }); }).catch(function () {});
+            }
+          } else if (d.type === "stop") {
+            stopSession();
+          }
+        });
+
+        async function stopSession() {
+          try { if (stream && active) await stream.stopVideo(); } catch (e) {}
+          try { if (processor && stream) await stream.removeProcessor(processor); } catch (e) {}
+          try { if (client) await client.leave(); } catch (e) {}
+          try { window.WebVideoSDK.default.destroyClient(); } catch (e) {}
+          active = false;
+          starting = false;
+          processor = null;
+          stream = null;
+          client = null;
+          attached = {};
+          setStatus("left", "Left Zoom session.");
+        }
+
+        window.addEventListener("beforeunload", function () {
+          try { if (client) client.leave(); } catch (e) {}
+        });
+
+        post({ type: "ready" });
+      })();
+    </script>
+  </body>
+</html>

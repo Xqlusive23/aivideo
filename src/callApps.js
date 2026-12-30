@@ -33,6 +33,7 @@ export const MOBILE_CALL_APP_PACKAGES = [
   "com.whatsapp",
   "org.telegram.messenger",
   "org.thoughtcrime.securesms",
+  "us.zoom.videomeetings",
   "com.beint.zangi",
   "com.facebook.orca",
   "com.viber.voip",

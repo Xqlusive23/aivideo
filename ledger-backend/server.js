@@ -25,6 +25,9 @@ import { randomUUID } from "crypto";
 import { WebSocket, WebSocketServer } from "ws";
 import { createCallRoomManager } from "./callRooms.js";
 import { registerTelegramRoutes, getTelegramDiagnostics } from "./telegramBridge.js";
+import { registerWhatsAppRoutes, getWhatsAppDiagnostics } from "./whatsappBridge.js";
+import { registerSignalRoutes, getSignalBridgeState } from "./signalBridge.js";
+import { registerZoomRoutes } from "./zoomBridge.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -639,7 +642,9 @@ app.post("/api/webhooks/flutterwave", express.raw({ type: "application/json" }),
 app.use("/api/vidu", express.json({ limit: "30mb" }));
 
 app.use("/api/telegram/call/frame", express.raw({ type: "image/jpeg", limit: "4mb" }));
+app.use("/api/whatsapp/call/frame", express.raw({ type: "image/jpeg", limit: "4mb" }));
 app.use("/api/telegram", express.json({ limit: "20mb" }));
+app.use("/api/whatsapp", express.json({ limit: "20mb" }));
 app.use(express.json());
 
 function normalizePlatformScope(platform) {
@@ -718,6 +723,9 @@ const callRooms = createCallRoomManager({
 callRooms.registerRoutes(app);
 
 registerTelegramRoutes(app, { db, requireToken });
+registerWhatsAppRoutes(app, { db, requireToken });
+registerSignalRoutes(app, { db, requireToken });
+registerZoomRoutes(app, { requireToken });
 
 function requireVoiceChangerAccess(req, res, next) {
   if (hasVoiceChangerAccess(req.token)) return next();
@@ -1060,7 +1068,12 @@ app.delete("/api/admin/tokens/:token", (req, res) => {
 // Lightweight access check for frequent client polling (revoke detection).
 // Lightweight ping for client network checks (no auth).
 app.get("/api/health", (_req, res) => {
-  res.json({ ok: true, ...getTelegramDiagnostics() });
+  res.json({
+    ok: true,
+    ...getTelegramDiagnostics(),
+    ...getWhatsAppDiagnostics(),
+    signalDaemon: getSignalBridgeState(),
+  });
 });
 
 app.get("/api/access-check", requireToken, (req, res) => {

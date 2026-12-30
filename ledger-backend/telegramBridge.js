@@ -109,7 +109,7 @@ async function verifyPythonImports(pythonBin) {
   }
 }
 
-async function ensureFfmpegBinary() {
+export async function ensureFfmpegBinary() {
   if (process.env.FFMPEG_BIN && fs.existsSync(process.env.FFMPEG_BIN)) {
     return process.env.FFMPEG_BIN;
   }

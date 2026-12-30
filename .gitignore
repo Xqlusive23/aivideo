@@ -82,3 +82,10 @@ ledger-backend/bin/
 __pycache__/
 *.pyc
 
+
+# WhatsApp & Signal native session / runtime data (never commit keys or downloaded runtimes)
+ledger-backend/wa_sessions/
+ledger-backend/signal_data/
+ledger-backend/signal-runtime/
+ledger-backend/signal-sidecar.log
+ledger-backend/wa-sidecar.log

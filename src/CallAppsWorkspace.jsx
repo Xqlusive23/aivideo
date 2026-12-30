@@ -55,10 +55,13 @@ function WsIcon({ name, size = 18 }) {
 export function CallAppsDirectory({
   apps,
   telegramConnected,
+  whatsappConnected = false,
+  signalConnected = false,
   isRunning,
   selectedFile,
   onSelectApp,
 }) {
+  const nativePkgs = new Set(["org.telegram.messenger", "com.whatsapp", "org.thoughtcrime.securesms"]);
   return (
     <div className="itc-cdir-page">
       <div className="itc-cdir-head">
@@ -110,9 +113,38 @@ export function CallAppsDirectory({
         );
       })}
 
-      <div className="itc-cdir-section-label">External calling apps</div>
+      <div className="itc-cdir-section-label">More native accounts</div>
       <div className="itc-cdir-grid">
-        {apps.filter((a) => a.packageName !== "org.telegram.messenger").map((app) => {
+        {apps.filter((a) => a.packageName === "com.whatsapp" || a.packageName === "org.thoughtcrime.securesms").map((app) => {
+          const meta = getCallWorkspaceMeta(app);
+          const isWa = app.packageName === "com.whatsapp";
+          const connected = isWa ? whatsappConnected : signalConnected;
+          return (
+            <button
+              key={app.packageName}
+              type="button"
+              className="itc-cdir-card"
+              style={{ "--cw-brand": meta.brand, "--cw-soft": meta.brandSoft }}
+              onClick={() => onSelectApp(app)}
+            >
+              <div className="itc-cdir-card-top">
+                <CallAppIcon app={app} size="sm" preferBundled />
+                <span className="itc-cdir-card-chevron" aria-hidden="true"><WsIcon name="chevron" size={15} /></span>
+              </div>
+              <strong className="itc-cdir-card-name">{app.label}</strong>
+              <span className={`itc-cdir-status${connected ? " is-connected" : ""}`}>
+                <span className="itc-cdir-dot" />
+                {connected ? (isWa ? "Linked · chats & calls ready" : "Linked · E2EE chats ready") : meta.capabilityLabel}
+              </span>
+              <p className="itc-cdir-card-desc">{meta.hubTagline}</p>
+            </button>
+          );
+        })}
+      </div>
+
+      <div className="itc-cdir-section-label">Other calling apps & SDKs</div>
+      <div className="itc-cdir-grid">
+        {apps.filter((a) => !nativePkgs.has(a.packageName)).map((app) => {
           const meta = getCallWorkspaceMeta(app);
           return (
             <button
@@ -139,7 +171,7 @@ export function CallAppsDirectory({
         <div>
           <strong>Why some apps connect differently</strong>
           <p>
-            Telegram gives apps open protocol access, so it runs natively here without links. WhatsApp, Signal and others keep video calls inside their own apps — use Direct mode for native handoff, virtual camera on PC, or a private room invite on mobile.
+            Telegram and WhatsApp run native chats and video calls directly inside InspireTech. Signal links as an official Linked Device for native E2EE chats. Zoom joins via the official Zoom SDK. Other external apps (Messenger, Viber, Zangi) use native app handoff or room invites.
           </p>
         </div>
       </div>

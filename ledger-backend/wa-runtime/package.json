@@ -1,0 +1,13 @@
+{
+  "name": "inspiretech-wa-runtime",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Isolated WhatsApp native client runtime (Baileys + baileys-voip)",
+  "dependencies": {
+    "baileys": "7.3.1",
+    "baileys-voip": "0.1.3",
+    "node-datachannel": "0.33.7",
+    "qrcode": "1.5.4"
+  }
+}
