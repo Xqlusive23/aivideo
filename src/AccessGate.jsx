@@ -12,6 +12,7 @@ export default function AccessGate({
   companionMode = false,
   loading = false,
   setupMessage = "",
+  hideHomeLink = false,
 }) {
   const [tokenInput, setTokenInput] = useState("");
   const [installVirtualMic, setInstallVirtualMic] = useState(false);
@@ -104,7 +105,7 @@ export default function AccessGate({
         <WhatsAppLink message={WHATSAPP_ACCESS_REQUEST_MESSAGE}>
           💬 Or message us on WhatsApp
         </WhatsAppLink>
-        {!embedded && !companionMode && (
+        {!embedded && !companionMode && !hideHomeLink && (
           <Link to="/" className="itc-access-back">
             ← Back to home
           </Link>

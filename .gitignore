@@ -33,6 +33,9 @@ desktop.ini
 Thumbs.db
 .DS_Store
 
+# Bundled Android APK build artifact
+public/*.apk
+
 # Desktop app build artifacts
 aivideo-companion/release/
 aivideo-companion/release-*/
@@ -65,4 +68,14 @@ aivideo-companion/resources/drivers/vb-cable/*
 # MF virtual camera native build outputs
 aivideo-companion/native/mf-virtualcam/build/
 aivideo-companion/resources/drivers/mf-virtualcam/
+
+
+# Local Telegram call runtime (venv, ffmpeg, reference media)
+ledger-backend/.venv-telegram/
+ledger-backend/tools/
+ledger-backend/tg_call_media/
+
+# Python bytecode caches
+__pycache__/
+*.pyc
 

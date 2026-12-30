@@ -5,6 +5,7 @@ import "./index.css";
 import "./inspiretech.css";
 import LandingPage from "./LandingPage.jsx";
 import App from "./App.jsx";
+import CallRoomPage from "./CallRoomPage.jsx";
 import CheckoutPage from "./CheckoutPage.jsx";
 import LegalPage from "./LegalPage.jsx";
 import LiveChatInit from "./LiveChatInit.jsx";
@@ -22,15 +23,26 @@ function isCompanionApp() {
   return typeof window !== "undefined" && Boolean(window.inspiretechCompanion?.isDesktop);
 }
 
+// Native mobile app (Capacitor APK): landing page and marketing pages are excluded.
+function isNativeApp() {
+  if (typeof window === "undefined") return false;
+  if (window.Capacitor?.isNativePlatform?.()) return true;
+  return Boolean(window.androidBridge);
+}
+
+function isEmbeddedApp() {
+  return isCompanionApp() || isNativeApp();
+}
+
 function SiteGuard() {
-  if (isCompanionApp()) {
+  if (isEmbeddedApp()) {
     return <Navigate to="/app" replace />;
   }
   return <SiteLayout />;
 }
 
 function DefaultRedirect() {
-  return <Navigate to={isCompanionApp() ? "/app" : "/"} replace />;
+  return <Navigate to={isEmbeddedApp() ? "/app" : "/"} replace />;
 }
 
 createRoot(document.getElementById("root")).render(
@@ -46,6 +58,7 @@ createRoot(document.getElementById("root")).render(
           <Route path="/download" element={<SiteDownload />} />
         </Route>
         <Route path="/app" element={<App />} />
+        <Route path="/call/:roomId" element={<CallRoomPage />} />
         <Route path="/pay" element={<CheckoutPage />} />
         <Route path="/checkout" element={<CheckoutPage />} />
         <Route path="/terms" element={<LegalPage docId="terms" />} />

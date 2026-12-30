@@ -20,6 +20,8 @@ export function normalizeAccessToken(raw) {
 export function getClientPlatform() {
   if (typeof window === "undefined") return "desktop-web";
   if (window.inspiretechCompanion?.isDesktop) return "windows-app";
+  // Native Capacitor shell (APK): always use the "mobile" revocation scope.
+  if (window.Capacitor?.isNativePlatform?.() || window.androidBridge) return "mobile";
   if (/iPhone|iPad|iPod|Android|Mobile/i.test(navigator.userAgent || "")) return "mobile";
   return "desktop-web";
 }

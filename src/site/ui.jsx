@@ -1,5 +1,9 @@
 import React, { useEffect, useRef, useState } from "react";
-import { WINDOWS_DOWNLOAD_URL, WINDOWS_DOWNLOAD_FALLBACK } from "../siteConfig";
+import {
+  ANDROID_DOWNLOAD_URL,
+  WINDOWS_DOWNLOAD_URL,
+  WINDOWS_DOWNLOAD_FALLBACK,
+} from "../siteConfig";
 
 const BASE = import.meta.env.BASE_URL || "/";
 
@@ -31,6 +35,29 @@ export function WindowsIcon() {
         d="M3 5.5 10.5 4.2v7.1H3V5.5zm0 8.4h7.5v7.3L3 19.5v-5.6zm9-9.3L21 3.1v8.6h-9V4.6zm0 9.3h9v8.6l-9-1.4v-7.2z"
       />
     </svg>
+  );
+}
+
+export function AndroidIcon() {
+  return (
+    <svg className="itc-windows-icon" viewBox="0 0 24 24" aria-hidden="true">
+      <path
+        fill="currentColor"
+        d="M17.6 9.1c-.1-.1-1.9-.3-3.7.4-.2.1-.4.2-.6.2L11.8 8c-1.4-.8-2.8-.9-3.4-.8-1.4.2-2.4 1.1-2.9 2.2-1.9 3.2-.5 8 1.4 10.6.9 1.2 1.8 2.4 3.1 2.4 1.2 0 1.7-.8 3.2-.8s1.9.8 3.2.8c1.4 0 2.2-1.2 3.1-2.4.7-1 1-1.9 1.2-2.3-2.5-1-2.9-4.3-.4-5.5-.7-1.1-2-1.7-3.1-1.9zM13.9 4.8c.7-.8 1.1-2 1-3.1-1 .1-2.2.7-2.9 1.5-.6.7-1.1 1.9-1 3 1.1.1 2.2-.6 2.9-1.4z"
+      />
+    </svg>
+  );
+}
+
+export function AndroidDownloadButton({
+  className = "site-btn site-btn--ghost",
+  label = "Download for Android",
+}) {
+  return (
+    <a href={ANDROID_DOWNLOAD_URL} className={className} download="InspireTech.apk">
+      <AndroidIcon />
+      <span>{label}</span>
+    </a>
   );
 }
 

@@ -1,9 +1,14 @@
-import React, { useState, useRef, useEffect } from "react";
+import React, { useState, useRef, useEffect, useCallback } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import AccessGate from "./AccessGate.jsx";
+import CallLinkShare, { CallAppIcon } from "./CallLinkShare.jsx";
+import { KNOWN_CALL_APPS, MOBILE_CALL_APP_PACKAGES } from "./callApps.js";
+import { telegramApi } from "./telegram.js";
+import "./telegramChat.css";
 import { LogoLockup } from "./Logo.jsx";
 import { WHATSAPP_NUMBER, WHATSAPP_DEFAULT_MESSAGE, WHATSAPP_TRIAL_PURCHASE_MESSAGE } from "./siteConfig.js";
 import WhatsAppLink from "./WhatsAppLink.jsx";
+import brandMarkSrc from "./assets/brand-mark.png";
 import { theme } from "./theme.js";
 import {
   LEDGER_URL,
@@ -44,6 +49,52 @@ import {
 
 const { colors: c, gradients: g, fonts: f, radius: r, shadow: s } = theme;
 const fd = f.display;
+
+const MOBILE_NAV_ITEMS = [
+  { id: "dashboard", label: "Home", ariaLabel: "Dashboard", icon: "home" },
+  { id: "studio", label: "Studio", ariaLabel: "Studio", icon: "studio" },
+  { id: "apps", label: "Apps", ariaLabel: "Calling apps", icon: "apps" },
+  { id: "credits", label: "Credits", ariaLabel: "Credit purchase", icon: "wallet" },
+];
+
+const MOBILE_CURATED_CALL_APPS = MOBILE_CALL_APP_PACKAGES
+  .map((packageName) => KNOWN_CALL_APPS.find((app) => app.packageName === packageName))
+  .filter(Boolean);
+
+const MOBILE_ICON_PATHS = {
+  home: <><path d="M3 10.5 12 3l9 7.5" /><path d="M5 9.5V21h14V9.5" /><path d="M9 21v-6h6v6" /></>,
+  studio: <><rect x="3" y="5" width="13" height="14" rx="3" /><path d="m16 10 5-3v10l-5-3" /></>,
+  apps: <><rect x="3" y="3" width="7" height="7" rx="2" /><rect x="14" y="3" width="7" height="7" rx="2" /><rect x="3" y="14" width="7" height="7" rx="2" /><rect x="14" y="14" width="7" height="7" rx="2" /></>,
+  wallet: <><rect x="3" y="5" width="18" height="15" rx="3" /><path d="M3 9h18" /><path d="M16 14h2" /></>,
+  bolt: <path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z" />,
+  sparkles: <><path d="m12 3 1.7 4.3L18 9l-4.3 1.7L12 15l-1.7-4.3L6 9l4.3-1.7L12 3Z" /><path d="m19 14 .8 2.2L22 17l-2.2.8L19 20l-.8-2.2L16 17l2.2-.8L19 14Z" /></>,
+  arrow: <><path d="M5 12h14" /><path d="m13 6 6 6-6 6" /></>,
+  chevron: <path d="m9 5 7 7-7 7" />,
+  back: <path d="m15 18-6-6 6-6" />,
+  check: <path d="m5 12 4 4L19 6" />,
+  shield: <><path d="M12 3 4 6v6c0 5 3.4 8.2 8 9 4.6-.8 8-4 8-9V6l-8-3Z" /><path d="m9 12 2 2 4-4" /></>,
+  image: <><rect x="3" y="3" width="18" height="18" rx="3" /><circle cx="8.5" cy="8.5" r="1.5" /><path d="m21 15-5-5L5 21" /></>,
+  camera: <><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3l-2.5-3Z" /><circle cx="12" cy="13" r="3.5" /></>,
+};
+
+function MobileUiIcon({ name, size = 18 }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+    >
+      {MOBILE_ICON_PATHS[name] || MOBILE_ICON_PATHS.bolt}
+    </svg>
+  );
+}
 
 function formatStatusDisplay(raw) {
   const exact = {
@@ -110,6 +161,12 @@ const MOBILE_LAYOUT_MAX_WIDTH = 900;
 function isMobileUserAgent() {
   if (typeof navigator === "undefined") return false;
   return /iPhone|iPad|iPod|Android|Mobile/i.test(navigator.userAgent || "");
+}
+
+function isNativeMobileApp() {
+  if (typeof window === "undefined") return false;
+  if (window.Capacitor?.isNativePlatform?.()) return true;
+  return Boolean(window.androidBridge);
 }
 
 function getStreamFacingMode(stream) {
@@ -258,14 +315,14 @@ function drawHtmlImageCover(ctx, img, destX, destY, destWidth, destHeight) {
  * composite the character photo onto the scene JPG — same structure as a
  * reference photo that already has person + environment.
  */
-async function composeSceneReferenceImage(sceneFile, characterFile) {
+async function composeSceneReferenceImage(sceneFile, characterFile, { portrait = false } = {}) {
   const [sceneImg, charImg] = await Promise.all([
     loadImageFile(sceneFile),
     loadImageFile(characterFile),
   ]);
-  // Match Full HD / reference upload edge so scene+character isn't softer than a plain reference.
-  const width = 1920;
-  const height = 1080;
+  // Match feed orientation so portrait mobile sessions don't get a landscape reference frame.
+  const width = portrait ? 1080 : 1920;
+  const height = portrait ? 1920 : 1080;
   const canvas = document.createElement("canvas");
   canvas.width = width;
   canvas.height = height;
@@ -485,9 +542,47 @@ const VOICE_RT_FRAME_SAMPLES_DEFAULT = 6400; // 400ms @ 16kHz — must match voi
 const VOICE_UPGRADE_MESSAGE = `Voice changer requires a plan of at least ${VOICE_MIN_PURCHASE_CREDITS.toLocaleString()} credits/month. Upgrade in Credits below.`;
 const BACKGROUND_UPGRADE_MESSAGE = `Background prompt and reference background require a plan of at least ${BACKGROUND_MIN_PURCHASE_CREDITS.toLocaleString()} credits/month. Upgrade in Credits below.`;
 
+function formatTelegramChatTime(ts, withDate = false) {
+  if (!ts) return "";
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return "";
+  const now = new Date();
+  const sameDay = d.toDateString() === now.toDateString();
+  if (withDate && !sameDay) return d.toLocaleDateString([], { month: "short", day: "numeric" });
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
 export default function App() {
   const navigate = useNavigate();
   const [isRunning, setIsRunning] = useState(false);
+  const [outputStream, setOutputStream] = useState(null);
+  const [callLinkOpen, setCallLinkOpen] = useState(false);
+  const [callLinkMode, setCallLinkMode] = useState("quick");
+  const [mobileWorkspace, setMobileWorkspace] = useState("dashboard");
+  const [mobileTab, setMobileTab] = useState("dashboard");
+  const [mobileBackTarget, setMobileBackTarget] = useState("dashboard");
+  const [selectedCallApp, setSelectedCallApp] = useState(null);
+  const [telegramHandle, setTelegramHandle] = useState("");
+  const [telegramCode, setTelegramCode] = useState("");
+  const [telegramConnected, setTelegramConnected] = useState(false);
+  const [callAppError, setCallAppError] = useState("");
+  const [telegramStatus, setTelegramStatus] = useState({ configured: false, connected: false, account: null });
+  const [telegramContacts, setTelegramContacts] = useState([]);
+  const [telegramBusy, setTelegramBusy] = useState(false);
+  const [telegramPassword, setTelegramPassword] = useState("");
+  const [telegramNeedsPassword, setTelegramNeedsPassword] = useState(false);
+  const [selectedTelegramContact, setSelectedTelegramContact] = useState(null);
+  const [telegramMessages, setTelegramMessages] = useState([]);
+  const [telegramDraft, setTelegramDraft] = useState("");
+  const [telegramChatBusy, setTelegramChatBusy] = useState(false);
+  const [telegramChatSearch, setTelegramChatSearch] = useState("");
+  const [telegramCall, setTelegramCall] = useState(null);
+  const [telegramRemoteReady, setTelegramRemoteReady] = useState(false);
+  const telegramRemoteImgRef = useRef(null);
+  const telegramRemoteUrlRef = useRef("");
+  const telegramMessagesEndRef = useRef(null);
+  const telegramCallVideoRef = useRef(null);
+  const suppressMobileTheaterRef = useRef(false);
   const [status, setStatus] = useState("SYSTEM STANDBY");
   const [selectedFile, setSelectedFile] = useState(null);
   const [imagePreview, setImagePreview] = useState(null);
@@ -504,6 +599,9 @@ export default function App() {
   const [useReferenceBackground, setUseReferenceBackground] = useState(false);
   const [transformationPrompt, setTransformationPrompt] = useState(DEFAULT_TRANSFORMATION_PROMPT);
   const [activeBackgroundSceneId, setActiveBackgroundSceneId] = useState("");
+  const callSceneLabel = activeBackgroundSceneId
+    ? BACKGROUND_SCENES.find((scene) => scene.id === activeBackgroundSceneId)?.label || ""
+    : "";
   const [applyingSceneId, setApplyingSceneId] = useState("");
   const [sceneTransitionActive, setSceneTransitionActive] = useState(false);
   const [backgroundUpdatedNote, setBackgroundUpdatedNote] = useState("");
@@ -611,6 +709,7 @@ export default function App() {
 
   const getClientPlatform = () => {
     if (isCompanionApp()) return "windows-app";
+    if (isNativeMobileApp()) return "mobile";
     const ua = typeof navigator !== "undefined" ? navigator.userAgent || "" : "";
     if (/iPhone|iPad|iPod|Android|Mobile/i.test(ua)) return "mobile";
     if (typeof window !== "undefined" && window.matchMedia(`(max-width: ${MOBILE_LAYOUT_MAX_WIDTH}px)`).matches) {
@@ -685,6 +784,8 @@ export default function App() {
 
   const localVideoRef = useRef(null);
   const outputVideoRef = useRef(null);
+  const outputCaptureVideoRef = useRef(null);
+  const outputStreamSyncTimerRef = useRef(null);
   const companionCanvasRef = useRef(null);
   const companionCaptureIntervalRef = useRef(null);
   const companionAudioRef = useRef(null);
@@ -768,8 +869,16 @@ export default function App() {
   const voicePreviewAudioRef = useRef(null);
   const voicePreviewObjectUrlRef = useRef(null);
 
+  const getCameraTargetSize = () => {
+    const { virtualWidth, virtualHeight } = getOutputQualityConfig(outputQuality);
+    if (isMobileLayout || isMobileUserAgent()) {
+      return { width: Math.min(virtualWidth, virtualHeight), height: Math.max(virtualWidth, virtualHeight) };
+    }
+    return { width: virtualWidth, height: virtualHeight };
+  };
+
   const buildVideoConstraints = (deviceId, { strictDevice = false, relaxed = false } = {}) => {
-    const { virtualWidth: targetWidth, virtualHeight: targetHeight } = getOutputQualityConfig(outputQuality);
+    const { width: targetWidth, height: targetHeight } = getCameraTargetSize();
     const constraints = {
       frameRate: relaxed ? { ideal: 30 } : { ideal: 30, max: 30 },
       width: relaxed ? { ideal: targetWidth } : { ideal: targetWidth, max: targetWidth },
@@ -786,12 +895,12 @@ export default function App() {
 
   const applyStableVideoTrackSettings = (track) => {
     if (!track?.applyConstraints) return;
-    const { virtualWidth, virtualHeight } = getOutputQualityConfig(outputQuality);
+    const { width: targetWidth, height: targetHeight } = getCameraTargetSize();
     track
       .applyConstraints({
         frameRate: { ideal: 30, max: 30 },
-        width: { ideal: virtualWidth, max: virtualWidth },
-        height: { ideal: virtualHeight, max: virtualHeight },
+        width: { ideal: targetWidth },
+        height: { ideal: targetHeight },
       })
       .catch(() => {});
   };
@@ -1334,12 +1443,12 @@ export default function App() {
 
   useEffect(() => {
     if (!isMobileWebStudio || !showAddCredits) return;
-    setMobileControlsOpen(true);
-    const timer = setTimeout(() => {
-      creditSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
-    }, 80);
-    return () => clearTimeout(timer);
-  }, [showAddCredits, isMobileWebStudio]);
+    setMobileBackTarget(mobileWorkspace === "credits" ? "dashboard" : mobileWorkspace);
+    setShowAddCredits(false);
+    setMobileTab("credits");
+    setMobileWorkspace("credits");
+    window.scrollTo({ top: 0, behavior: "auto" });
+  }, [showAddCredits, isMobileWebStudio, mobileWorkspace]);
 
   const THEATER_CONTROLS_HIDE_MS = 3500;
 
@@ -1442,7 +1551,7 @@ export default function App() {
 
   // Mobile: auto edge-to-edge output when live (no manual full-screen tap).
   useEffect(() => {
-    if (!shouldUseMobileTheater() || !isRunning || mobileOutputFocus) return undefined;
+    if (suppressMobileTheaterRef.current || !shouldUseMobileTheater() || !isRunning || mobileOutputFocus) return undefined;
     let cancelled = false;
     const tryAutoTheater = () => {
       if (cancelled || mobileOutputFocusRef.current || !isRunningRef.current) return true;
@@ -1960,9 +2069,16 @@ export default function App() {
     }
   };
 
-  const scrollToCreditsSection = () => {
-    creditSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
-    setShowAddCredits(true);
+  const openMobileTab = (tab) => {
+    if (tab === "credits") {
+      setMobileBackTarget(mobileWorkspace === "credits" ? "dashboard" : mobileWorkspace);
+      setMobileTab("credits");
+      setMobileWorkspace("credits");
+    } else {
+      setMobileTab(tab === "connect" ? "apps" : tab);
+      setMobileWorkspace(tab === "connect" ? "connect" : tab);
+    }
+    window.scrollTo({ top: 0, behavior: "auto" });
   };
 
   const runCompanionDriverSetup = async ({
@@ -3140,7 +3256,7 @@ export default function App() {
   // open the billing session. This matches the pre-Vidu behaviour: renderer
   // warm-up, RTC join and handshake are never billed — only visible output is.
   const armFirstFrameBilling = () => {
-    const video = outputVideoRef.current;
+    const video = outputCaptureVideoRef.current || outputVideoRef.current;
     let cancelled = false;
     let timer = null;
     let rvfcHandle = null;
@@ -3468,7 +3584,8 @@ export default function App() {
     const file = selectedFile;
     if (!file) return assetUrlToDataUri(scene.image);
     const enhance = Boolean(enhanceMask);
-    const cacheKey = `${scene.id}|${file.name}|${file.size}|${file.lastModified}|${enhance ? 1 : 0}`;
+    const portrait = isMobileWebStudio || isMobileLayout || isMobileUserAgent();
+    const cacheKey = `${scene.id}|${file.name}|${file.size}|${file.lastModified}|${enhance ? 1 : 0}|${portrait ? "p" : "l"}`;
     const cache = sceneDataUriCacheRef.current;
     if (!cache.has(cacheKey)) {
       const pending = (async () => {
@@ -3476,7 +3593,7 @@ export default function App() {
           fetchSceneImageFile(scene),
           prepareReferenceImageForUpload(file, { enhance }),
         ]);
-        const compositeFile = await composeSceneReferenceImage(sceneFile, characterFile);
+        const compositeFile = await composeSceneReferenceImage(sceneFile, characterFile, { portrait });
         return fileToViduDataUri(compositeFile);
       })().catch((err) => {
         cache.delete(cacheKey);
@@ -3724,6 +3841,8 @@ export default function App() {
       outputVideoRef.current.muted = false;
     }
 
+    const qualitySize = getOutputQualityConfig(outputQuality);
+    const portraitCamera = isMobileWebStudio || isMobileLayout || isMobileUserAgent();
     setStatus("CONNECTING TO VIDU RENDERER...");
     const controller = await startViduEditing({
       ledgerUrl: LEDGER_URL,
@@ -3732,10 +3851,12 @@ export default function App() {
       imageUrl,
       editingType,
       deviceId: selectedVideoDeviceIdRef.current || undefined,
+      videoWidth: portraitCamera ? Math.min(qualitySize.virtualWidth, qualitySize.virtualHeight) : undefined,
+      videoHeight: portraitCamera ? Math.max(qualitySize.virtualWidth, qualitySize.virtualHeight) : undefined,
       audioEnabled,
       audioDeviceId: isMobileWebStudio ? undefined : selectedAudioDeviceIdRef.current || undefined,
       localVideo: localVideoRef.current,
-      outputVideo: outputVideoRef.current,
+      outputVideo: outputCaptureVideoRef.current || outputVideoRef.current,
       onLive: () => {
         if (!isRunningRef.current) return;
         // The renderer accepted the session, but the edited stream is not visible
@@ -3749,8 +3870,30 @@ export default function App() {
         // frame is presented — not here, where the remote view has only just
         // been bound and the meter is not yet warranted.
         transformOutputReadyRef.current = true;
+        // AliRTC binds video.srcObject asynchronously (inside a timer + promise),
+        // so reading it synchronously right here always gets null. Poll briefly
+        // until the stream is attached to our persistent capture <video>.
+        if (outputStreamSyncTimerRef.current) {
+          window.clearInterval(outputStreamSyncTimerRef.current);
+          outputStreamSyncTimerRef.current = null;
+        }
+        let streamSyncTries = 0;
+        const syncStream = () => {
+          const stream = outputCaptureVideoRef.current?.srcObject || null;
+          if (stream) {
+            setOutputStream(stream);
+          }
+          if (stream || !isRunningRef.current || ++streamSyncTries >= 60) {
+            if (outputStreamSyncTimerRef.current) {
+              window.clearInterval(outputStreamSyncTimerRef.current);
+              outputStreamSyncTimerRef.current = null;
+            }
+          }
+        };
+        syncStream();
+        outputStreamSyncTimerRef.current = window.setInterval(syncStream, 100);
         setStatus("VIDU LIVE — EDITING ACTIVE");
-        if (shouldUseMobileTheater()) {
+        if (!suppressMobileTheaterRef.current && shouldUseMobileTheater()) {
           void enterOutputTheater({ silent: true, force: true, requireStream: false });
         }
       },
@@ -3782,6 +3925,332 @@ export default function App() {
     }
     viduControllerRef.current = controller;
   };
+
+  const loadTelegramContacts = useCallback(async (tokenOverride) => {
+    const token = tokenOverride || accessToken;
+    if (!token) return;
+    try {
+      const data = await telegramApi("/api/telegram/chats", { token });
+      setTelegramContacts(Array.isArray(data?.chats) ? data.chats : []);
+    } catch (e) {
+      setCallAppError(e.message || "Failed to load Telegram chats.");
+    }
+  }, [accessToken]);
+
+  const loadTelegramStatus = useCallback(async (tokenOverride) => {
+    const token = tokenOverride || accessToken;
+    if (!token) return;
+    try {
+      const data = await telegramApi("/api/telegram/status", { token });
+      setTelegramStatus(data || { configured: false, connected: false, account: null });
+      setTelegramConnected(Boolean(data?.connected));
+      if (data?.connected) await loadTelegramContacts(token);
+    } catch (e) {
+      setTelegramStatus({ configured: false, connected: false, account: null, error: e.message });
+      setTelegramConnected(false);
+    }
+  }, [accessToken, loadTelegramContacts]);
+
+  useEffect(() => {
+    if (!accessToken || !isMobileWebStudio) return;
+    void loadTelegramStatus();
+  }, [accessToken, isMobileWebStudio, loadTelegramStatus]);
+
+  const sendTelegramCode = async (forceSms = false) => {
+    setTelegramBusy(true); setCallAppError(""); setStatus(forceSms ? "Requesting Telegram SMS code..." : "Sending Telegram code...");
+    try {
+      const data = await telegramApi("/api/telegram/send-code", { token: accessToken, method: "POST", body: { phone: telegramHandle, forceSms } });
+      setTelegramNeedsPassword(false);
+      setStatus(data?.isCodeViaApp
+        ? "Code was sent inside your Telegram app (not SMS). Open Telegram to read it, or tap Send via SMS."
+        : `SMS code requested for ${data?.phone || telegramHandle}. Enter it below.`);
+    } catch (e) { setCallAppError(e.message || "Failed to send Telegram code."); setStatus("Telegram code not sent."); }
+    finally { setTelegramBusy(false); }
+  };
+
+  const signInTelegram = async () => {
+    setTelegramBusy(true); setCallAppError(""); setStatus("Connecting Telegram...");
+    try {
+      const data = await telegramApi("/api/telegram/sign-in", { token: accessToken, method: "POST", body: { phone: telegramHandle, code: telegramCode, password: telegramPassword } });
+      setTelegramConnected(Boolean(data?.connected));
+      setTelegramStatus({ configured: true, connected: true, account: data?.account || null });
+      setTelegramNeedsPassword(false);
+      setTelegramPassword("");
+      setStatus("Telegram connected.");
+      await loadTelegramContacts();
+    } catch (e) {
+      if (e?.data?.passwordRequired) setTelegramNeedsPassword(true);
+      setCallAppError(e.message || "Failed to connect Telegram.");
+      setStatus("Telegram connection failed.");
+    } finally { setTelegramBusy(false); }
+  };
+
+  const loadTelegramMessages = useCallback(async (chat) => {
+    if (!chat?.id || !accessToken) return;
+    try {
+      const params = `chatId=${encodeURIComponent(chat.id)}&accessHash=${encodeURIComponent(chat.accessHash || "")}`;
+      const data = await telegramApi(`/api/telegram/messages?${params}`, { token: accessToken });
+      setTelegramMessages(Array.isArray(data?.messages) ? data.messages : []);
+    } catch (e) {
+      setCallAppError(e.message || "Failed to load chat messages.");
+    }
+  }, [accessToken]);
+
+  useEffect(() => {
+    if (!selectedTelegramContact?.id || mobileWorkspace !== "connect" || !telegramConnected) return undefined;
+    void loadTelegramMessages(selectedTelegramContact);
+    const interval = window.setInterval(() => {
+      void loadTelegramMessages(selectedTelegramContact);
+    }, 5000);
+    return () => window.clearInterval(interval);
+  }, [selectedTelegramContact, mobileWorkspace, telegramConnected, loadTelegramMessages]);
+
+  useEffect(() => {
+    if (!telegramMessagesEndRef.current) return;
+    telegramMessagesEndRef.current.scrollIntoView({ block: "end" });
+  }, [telegramMessages.length, selectedTelegramContact?.id]);
+
+  const sendTelegramChatText = async () => {
+    const text = telegramDraft.trim();
+    if (!text || !selectedTelegramContact?.id || telegramChatBusy) return;
+    setTelegramChatBusy(true);
+    setCallAppError("");
+    try {
+      await telegramApi("/api/telegram/send-message", {
+        token: accessToken,
+        method: "POST",
+        body: { toId: selectedTelegramContact.id, accessHash: selectedTelegramContact.accessHash || "", message: text },
+      });
+      setTelegramDraft("");
+      await loadTelegramMessages(selectedTelegramContact);
+    } catch (e) {
+      setCallAppError(e.message || "Failed to send message.");
+    } finally {
+      setTelegramChatBusy(false);
+    }
+  };
+
+  const endTelegramCall = useCallback(async () => {
+    try {
+      await telegramApi("/api/telegram/call/end", { token: accessToken, method: "POST", body: {} });
+    } catch { /* ignore */ }
+    suppressMobileTheaterRef.current = false;
+    stopTransformationRef.current?.();
+    setTelegramCall(null);
+  }, [accessToken]);
+
+  const startTelegramCall = async () => {
+    const contact = selectedTelegramContact;
+    if (!contact?.id) { setCallAppError("Pick a chat first."); return; }
+    if (!selectedFile) { setCallAppError("Select a reference image in Studio first."); return; }
+    setCallAppError("");
+    setTelegramChatBusy(true);
+    suppressMobileTheaterRef.current = true;
+    try {
+      if (mobileOutputFocus) await exitOutputTheater();
+      if (telegramCall) await endTelegramCall();
+      suppressMobileTheaterRef.current = true;
+      setTelegramCall({ contact, status: "starting", statusText: "Starting live transformation...", minimized: false });
+      const callStart = telegramApi("/api/telegram/call/start", {
+        token: accessToken,
+        method: "POST",
+        body: { chatId: contact.id, accessHash: contact.accessHash || "" },
+      });
+      const transformStart = !isRunningRef.current ? startTransformation() : Promise.resolve();
+      await callStart;
+      setTelegramCall((prev) => (prev ? { ...prev, status: "ringing", statusText: "Ringing on Telegram..." } : prev));
+      await transformStart;
+      if (!isRunningRef.current) {
+        throw new Error("Live transformation did not start. Check credits, reference image, or studio status.");
+      }
+    } catch (e) {
+      setCallAppError(e?.message || "Could not start Telegram call.");
+      try { await telegramApi("/api/telegram/call/end", { token: accessToken, method: "POST", body: {} }); } catch { /* ignore */ }
+      stopTransformationRef.current?.();
+      setTelegramCall(null);
+      suppressMobileTheaterRef.current = false;
+    } finally {
+      setTelegramChatBusy(false);
+    }
+  };
+
+  const hasActiveTelegramCall = Boolean(telegramCall);
+  useEffect(() => {
+    if (!hasActiveTelegramCall || !accessToken) return undefined;
+    let cancelled = false;
+    let terminal = false;
+    const labels = {
+      ringing: "Ringing on Telegram...",
+      active: "Live transformation",
+      ended: "Call ended",
+      declined: "Call declined",
+      busy: "Contact is busy",
+      missed: "No answer",
+      error: "Call failed",
+    };
+    const poll = async () => {
+      if (cancelled || terminal) return;
+      try {
+        const data = await telegramApi("/api/telegram/call/status", { token: accessToken });
+        if (cancelled) return;
+        const st = data?.call?.status || "ringing";
+        const detail = st === "error" && data?.call?.error ? data.call.error : labels[st] || "Ringing on Telegram...";
+        setTelegramCall((prev) => (prev ? { ...prev, status: st, statusText: detail } : prev));
+        if (["ended", "declined", "busy", "missed", "error"].includes(st)) {
+          terminal = true;
+          suppressMobileTheaterRef.current = false;
+          stopTransformationRef.current?.();
+          window.setTimeout(() => setTelegramCall(null), 3200);
+        }
+      } catch { /* keep polling */ }
+    };
+    void poll();
+    const id = window.setInterval(poll, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [hasActiveTelegramCall, accessToken]);
+
+  const isTelegramCallFeeding = Boolean(telegramCall && !["ended", "declined", "busy", "missed", "error"].includes(telegramCall.status));
+  useEffect(() => {
+    if (!isTelegramCallFeeding || !accessToken) {
+      if (telegramRemoteUrlRef.current) {
+        URL.revokeObjectURL(telegramRemoteUrlRef.current);
+        telegramRemoteUrlRef.current = "";
+      }
+      if (telegramRemoteImgRef.current) telegramRemoteImgRef.current.removeAttribute("src");
+      setTelegramRemoteReady(false);
+      return undefined;
+    }
+    let cancelled = false;
+    let inFlight = false;
+    let shown = false;
+    const initialImg = telegramRemoteImgRef.current;
+    const poll = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 5000);
+      try {
+        const res = await fetch(`${LEDGER_URL}/api/telegram/call/remote-frame`, {
+          headers: {
+            "X-Access-Token": normalizeAccessToken(accessToken),
+            "X-Client-Platform": "mobile",
+          },
+          signal: controller.signal,
+        });
+        if (!res.ok || res.status === 204 || cancelled) return;
+        const blob = await res.blob();
+        if (!blob || blob.size === 0 || cancelled) return;
+        const url = URL.createObjectURL(blob);
+        // Update the PiP <img> directly so we do NOT re-render the whole App 6x/sec.
+        if (telegramRemoteImgRef.current) telegramRemoteImgRef.current.src = url;
+        if (telegramRemoteUrlRef.current) URL.revokeObjectURL(telegramRemoteUrlRef.current);
+        telegramRemoteUrlRef.current = url;
+        if (!shown) {
+          shown = true;
+          setTelegramRemoteReady(true);
+        }
+      } catch { /* keep polling */ } finally {
+        window.clearTimeout(timeoutId);
+        inFlight = false;
+      }
+    };
+    const id = window.setInterval(poll, 200);
+    void poll();
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+      if (telegramRemoteUrlRef.current) {
+        URL.revokeObjectURL(telegramRemoteUrlRef.current);
+        telegramRemoteUrlRef.current = "";
+      }
+      if (initialImg) initialImg.removeAttribute("src");
+    };
+  }, [isTelegramCallFeeding, accessToken]);
+
+  useEffect(() => {
+    if (!isTelegramCallFeeding || !accessToken) return undefined;
+    let cancelled = false;
+    let sending = false;
+    const canvas = document.createElement("canvas");
+    canvas.width = 540;
+    canvas.height = 960;
+    const ctx = canvas.getContext("2d", { alpha: false });
+    const pushFrame = () => {
+      if (cancelled || sending || !ctx) return;
+      const callVideo = telegramCallVideoRef.current;
+      const video = callVideo && callVideo.readyState >= 2 && callVideo.videoWidth > 0
+        ? callVideo
+        : (outputCaptureVideoRef.current || outputVideoRef.current);
+      if (!video || video.readyState < 2 || !video.videoWidth) return;
+      // Set the guard BEFORE drawing/encoding so draw + toBlob + fetch never overlap.
+      sending = true;
+      try {
+        drawVideoFrame(ctx, video, canvas.width, canvas.height, "cover", { fast: true });
+      } catch {
+        sending = false;
+        return;
+      }
+      canvas.toBlob((blob) => {
+        if (cancelled || !blob || blob.size === 0) {
+          sending = false;
+          return;
+        }
+        const controller = new AbortController();
+        const timeoutId = window.setTimeout(() => controller.abort(), 4000);
+        fetch(`${LEDGER_URL}/api/telegram/call/frame`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "image/jpeg",
+            "X-Access-Token": normalizeAccessToken(accessToken),
+            "X-Client-Platform": "mobile",
+          },
+          body: blob,
+          signal: controller.signal,
+        }).catch(() => {}).finally(() => {
+          window.clearTimeout(timeoutId);
+          sending = false;
+        });
+      }, "image/jpeg", 0.72);
+    };
+    const id = window.setInterval(pushFrame, 66);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [isTelegramCallFeeding, accessToken]);
+
+  // Safety net: if outputStream wasn't captured at subscription time, recover it
+  // from the always-mounted capture <video> while a Telegram call is active.
+  useEffect(() => {
+    if (!isTelegramCallFeeding || outputStream) return undefined;
+    const id = window.setInterval(() => {
+      const s = outputCaptureVideoRef.current?.srcObject || null;
+      if (s) setOutputStream(s);
+    }, 200);
+    return () => window.clearInterval(id);
+  }, [isTelegramCallFeeding, outputStream]);
+
+  const hasTelegramCallOverlay = Boolean(telegramCall && !telegramCall.minimized);
+  useEffect(() => {
+    const video = telegramCallVideoRef.current;
+    if (!video || !hasTelegramCallOverlay) return;
+    const stream = outputStream || outputCaptureVideoRef.current?.srcObject || null;
+    if (stream && !outputStream) setOutputStream(stream);
+    if (video.srcObject !== stream) video.srcObject = stream;
+    if (stream) video.play?.().catch(() => {});
+  }, [outputStream, hasTelegramCallOverlay]);
+
+  useEffect(() => {
+    const video = outputVideoRef.current;
+    if (!video) return;
+    if (video.srcObject !== (outputStream || null)) {
+      video.srcObject = outputStream || null;
+    }
+    if (outputStream) video.play?.().catch(() => {});
+  }, [outputStream, isMobileWebStudio, mobileWorkspace]);
 
   const startTransformation = async () => {
     // isRunning is React state — it doesn't update synchronously, so a fast
@@ -3961,7 +4430,15 @@ export default function App() {
       });
     }
 
+    suppressMobileTheaterRef.current = false;
+    if (outputStreamSyncTimerRef.current) {
+      window.clearInterval(outputStreamSyncTimerRef.current);
+      outputStreamSyncTimerRef.current = null;
+    }
+    if (outputCaptureVideoRef.current) outputCaptureVideoRef.current.srcObject = null;
     setRunningState(false);
+    setOutputStream(null);
+    setCallLinkOpen(false);
     setStatus((prev) => (prev.startsWith("OUT OF CREDITS") ? prev : "PIPELINE DISCONNECTED"));
     setElapsedSeconds(0);
     if (mobileOutputFocus) {
@@ -4052,6 +4529,9 @@ export default function App() {
   };
 
   const renderStatusRibbon = () => {
+    if (isMobileWebStudio && mobileWorkspace !== "studio" && !isRunning) {
+      return null;
+    }
     if (isMobileWebStudio) {
       return (
         <div className="itc-status-ribbon itc-status-ribbon-compact">
@@ -4228,28 +4708,42 @@ export default function App() {
           <div style={styles.sectionCard} className="itc-card itc-section-card">
             {isMobileWebStudio ? (
               <>
-                <div className="itc-studio-card-title">Setup</div>
+                <div className="itc-studio-card-title itc-mobile-setup-title">
+                  <span>Studio setup</span>
+                  <span className={`itc-mobile-setup-state${isRunning || mobileCameraPrimed ? " is-ready" : ""}`}>
+                    {isRunning ? "Live" : mobileCameraPrimed ? "Camera ready" : "Setup"}
+                  </span>
+                </div>
+                <p className="itc-mobile-setup-lead">Choose your character reference, enable the camera, then go live.</p>
                 <div className="itc-mobile-setup">
                   <button
                     type="button"
-                    className="itc-mobile-ref-picker"
+                    className={`itc-mobile-ref-picker${imagePreview ? " has-image" : ""}`}
                     onClick={() => fileInputRef.current?.click()}
                     disabled={isRunning}
                   >
                     {imagePreview ? (
-                      <img src={imagePreview} alt="" className="itc-mobile-ref-thumb" />
+                      <>
+                        <img src={imagePreview} alt="Selected reference" className="itc-mobile-ref-thumb" />
+                        {!isRunning && <span className="itc-mobile-ref-change">Change photo</span>}
+                      </>
                     ) : (
-                      <span className="itc-mobile-ref-empty">Tap to choose reference photo</span>
+                      <span className="itc-mobile-ref-empty">
+                        <span className="itc-mobile-ref-empty-icon"><MobileUiIcon name="image" size={22} /></span>
+                        <strong>Choose a reference photo</strong>
+                        <small>Tap to upload from your device</small>
+                      </span>
                     )}
                   </button>
                   <input type="file" ref={fileInputRef} accept="image/*" style={{ display: "none" }} onChange={(e) => handleFileChange(e.target.files?.[0])} />
                   <button
                     type="button"
-                    className="itc-btn itc-btn-primary itc-mobile-setup-btn"
+                    className={`itc-btn itc-btn-primary itc-mobile-setup-btn${mobileCameraPrimed ? " is-ready" : ""}`}
                     onClick={() => void primeMobileCamera()}
                     disabled={isRunning}
                   >
-                    {mobileCameraPrimed ? "Camera ready" : "Enable camera"}
+                    <MobileUiIcon name={mobileCameraPrimed ? "check" : "camera"} size={17} />
+                    <span>{mobileCameraPrimed ? "Camera ready" : "Enable camera"}</span>
                   </button>
                   <label className="itc-mobile-mic-toggle">
                     <input
@@ -4348,6 +4842,19 @@ export default function App() {
                       ))}
                     </select>
                   </div>
+                  {!isRunning && startBlocked && (
+                    <p className="itc-mobile-setup-hint itc-mobile-start-reason">
+                      {!selectedFile
+                        ? "Add a reference photo above to unlock Go live."
+                        : credits <= 0
+                        ? "Your credit balance is 0 — top up to unlock Go live."
+                        : ledgerUnreachable
+                        ? "Billing server unreachable — reconnect to continue."
+                        : weakNetwork
+                        ? networkQuality.message
+                        : "Finish setup to go live."}
+                    </p>
+                  )}
                   {!mobileCameraPrimed && (
                     <p className="itc-mobile-setup-hint">Allow camera access when your browser asks.</p>
                   )}
@@ -4589,6 +5096,7 @@ export default function App() {
       <>
         <AccessGate
           companionMode={isCompanionApp()}
+          hideHomeLink={isNativeMobileApp()}
           onAuthenticated={handleGateAuthenticated}
           tokenError={tokenError}
           loading={gateLoading || verifyingSaved}
@@ -4611,7 +5119,17 @@ export default function App() {
       <header className={`itc-top-header${companionToolbar ? " itc-top-header-companion" : ""}`}>
         <div className="itc-header-brand">
           <div className="itc-header-brand-id">
-            <LogoLockup size={companionToolbar ? "sm" : "md"} />
+            {isMobileWebStudio ? (
+              <span className="itc-mobile-brand-lockup">
+                <img src={brandMarkSrc} alt="" className="itc-mobile-brand-mark" />
+                <span className="itc-mobile-brand-text">
+                  <strong>INSPIRE_TECH</strong>
+                  <small>Mobile Studio</small>
+                </span>
+              </span>
+            ) : (
+              <LogoLockup size={companionToolbar ? "sm" : "md"} />
+            )}
             {!isMobileWebStudio && !companionToolbar && <span className="itc-header-version">v2.8</span>}
           </div>
           <div className="itc-header-actions">
@@ -4683,10 +5201,491 @@ export default function App() {
       </header>
       )}
 
+      {isMobileWebStudio && (
+        <div className="itc-mobile-toolbar-row">
+          <nav className="itc-mobile-toolbar" aria-label="Mobile studio sections">
+            {MOBILE_NAV_ITEMS.map((item) => {
+              const active = mobileTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  className={`itc-mobile-toolbar-item${active ? " is-active" : ""}`}
+                  onClick={() => openMobileTab(item.id)}
+                  aria-label={item.ariaLabel}
+                  aria-current={active ? "page" : undefined}
+                >
+                  <MobileUiIcon name={item.icon} size={20} />
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+        </div>
+      )}
+
+      {isMobileWebStudio && mobileWorkspace !== "studio" ? (
+        <main className="itc-mobile-workspace">
+          {mobileWorkspace === "dashboard" && (
+            <div className="itc-mobile-dashboard">
+              <div className="itc-workspace-head">
+                <div>
+                  <span className="itc-workspace-eyebrow">Mobile Studio</span>
+                  <h2>Your studio, on the go</h2>
+                  <p className="itc-workspace-sub">Transform your look live and share it in any call.</p>
+                </div>
+              </div>
+
+              <section className="itc-mobile-hero-card">
+                <div className="itc-mobile-hero-top">
+                  <span className={`itc-mobile-live-pill${isRunning ? " is-live" : ""}`}>
+                    <span className="itc-mobile-live-dot" aria-hidden="true" />
+                    {isRunning ? "Live now" : connectionStatusLabel}
+                  </span>
+                  <MobileUiIcon name="sparkles" size={18} />
+                </div>
+                <h3>{isRunning ? "Your transformation is live." : "Ready for your next live look."}</h3>
+                <p>{isRunning ? "Keep your session running or share a private call link." : "Pick a reference photo, enable your camera, and go live in a few taps."}</p>
+                <div className="itc-connect-actions">
+                  <button type="button" className="itc-btn itc-btn-primary" onClick={() => openMobileTab("studio")}>
+                    {isRunning ? "View live output" : "Open Studio"}
+                    <MobileUiIcon name="arrow" size={16} />
+                  </button>
+                  <button type="button" className="itc-btn itc-btn-secondary" onClick={() => openMobileTab("apps")}>
+                    Calling apps
+                  </button>
+                </div>
+              </section>
+
+              <section className="itc-mobile-balance-strip">
+                <span className="itc-mobile-balance-icon" aria-hidden="true"><MobileUiIcon name="wallet" size={21} /></span>
+                <div className="itc-mobile-balance-strip-copy">
+                  <span>Available credits</span>
+                  <strong>{creditsLoaded ? credits.toLocaleString() : "…"} <small>credits</small></strong>
+                  <small>{formatLiveTimeFromCredits(credits)} live time</small>
+                </div>
+                <button type="button" className="itc-mobile-topup-chip" onClick={() => openMobileTab("credits")}>
+                  Top up
+                </button>
+              </section>
+
+              <div className="itc-mobile-section-heading">
+                <h3>Quick access</h3>
+              </div>
+              <div className="itc-apps-grid">
+                <button type="button" className="itc-app-card itc-dashboard-card" onClick={() => openMobileTab("studio")}>
+                  <span className="itc-app-card-icon is-studio" aria-hidden="true"><MobileUiIcon name="studio" size={24} /></span>
+                  <span className="itc-app-card-name">Studio</span>
+                  <span className="itc-app-card-meta">Reference, camera, scenes and output</span>
+                  <span className="itc-app-card-link">Open Studio <MobileUiIcon name="arrow" size={14} /></span>
+                </button>
+                <button type="button" className="itc-app-card itc-dashboard-card" onClick={() => openMobileTab("apps")}>
+                  <span className="itc-dashboard-app-icons" aria-hidden="true">
+                    <CallAppIcon packageName="com.whatsapp" size="xs" />
+                    <CallAppIcon packageName="org.telegram.messenger" size="xs" />
+                    <CallAppIcon packageName="org.thoughtcrime.securesms" size="xs" />
+                  </span>
+                  <span className="itc-app-card-name">Calling apps</span>
+                  <span className="itc-app-card-meta">WhatsApp, Telegram, Signal &amp; more</span>
+                  <span className="itc-app-card-link">Choose an app <MobileUiIcon name="arrow" size={14} /></span>
+                </button>
+              </div>
+
+              <section className="itc-mobile-steps-card">
+                <h3>How it works</h3>
+                <div className="itc-mobile-step-row"><span>1</span><p><strong>Choose your look</strong><small>Upload a reference photo in Studio.</small></p></div>
+                <div className="itc-mobile-step-row"><span>2</span><p><strong>Go live</strong><small>Enable camera access and start transforming.</small></p></div>
+                <div className="itc-mobile-step-row"><span>3</span><p><strong>Share your call link</strong><small>Send it through Signal, WhatsApp, Telegram and more.</small></p></div>
+              </section>
+            </div>
+          )}
+          {mobileWorkspace === "credits" && (
+            <div className="itc-mobile-credits-page">
+              <div className="itc-workspace-head">
+                <div>
+                  <span className="itc-workspace-eyebrow">Wallet &amp; billing</span>
+                  <h2>Credit purchase</h2>
+                  <p className="itc-workspace-sub">Flexible packs for every live session.</p>
+                </div>
+                <button
+                  type="button"
+                  className="itc-mobile-back-btn"
+                  onClick={() => openMobileTab(mobileBackTarget === "credits" ? "dashboard" : mobileBackTarget)}
+                >
+                  <MobileUiIcon name="back" size={17} />
+                  <span>Back</span>
+                </button>
+              </div>
+
+              <section className={`itc-mobile-credit-balance${isLowCredit ? " is-low" : ""}`}>
+                <div className="itc-mobile-credit-balance-top">
+                  <span>Current balance</span>
+                  <span className="itc-mobile-balance-tag">{isLowCredit ? "Low balance" : "Active wallet"}</span>
+                </div>
+                <div className="itc-mobile-credit-balance-value">
+                  <strong>{creditsLoaded ? credits.toLocaleString() : "…"}</strong>
+                  <span>credits</span>
+                </div>
+                <div className="itc-mobile-credit-balance-meta">
+                  <span>{formatLiveTimeFromCredits(credits)} live</span>
+                  <span>~{DISPLAY_CREDITS_PER_SECOND} credits/sec</span>
+                </div>
+              </section>
+
+              {!allowPurchase ? (
+                <section className="itc-connect-card itc-mobile-locked-card">
+                  <span className="itc-workspace-eyebrow">{isTrialAccount ? "Trial plan" : "Checkout"}</span>
+                  <h3>{isTrialAccount ? "Unlock top-ups" : "Purchase locked"}</h3>
+                  <p>
+                    {trialEnded
+                      ? "Your free trial has ended. Message us on WhatsApp to choose a paid plan and unlock studio checkout."
+                      : isTrialAccount
+                      ? "Your trial includes starter credits. Choose a paid plan on WhatsApp to unlock self-serve credit top-ups."
+                      : "Self-serve checkout is not enabled on this account yet. Contact us on WhatsApp and we’ll help you get started."}
+                  </p>
+                  <WhatsAppLink message={WHATSAPP_TRIAL_PURCHASE_MESSAGE} className="itc-btn itc-btn-primary" showFallback={false}>
+                    Message us on WhatsApp
+                  </WhatsAppLink>
+                  {checkoutContactError && <div className="itc-call-share-error">{checkoutContactError}</div>}
+                </section>
+              ) : (
+                <>
+                  <div className="itc-mobile-section-heading">
+                    <div>
+                      <h3>Choose your pack</h3>
+                      <p>All packs include real-time Vidu S2 character swap.</p>
+                    </div>
+                    <span className="itc-mobile-pack-count">{TOP_UP_OPTIONS.length} packs</span>
+                  </div>
+                  <div className="itc-mobile-credit-list">
+                    {TOP_UP_OPTIONS.map((opt) => {
+                      const unlockLabel = opt.credits >= BACKGROUND_MIN_PURCHASE_CREDITS
+                        ? "Voice + scenes included"
+                        : opt.credits >= VOICE_MIN_PURCHASE_CREDITS
+                        ? "Voice changer included"
+                        : "Credits roll over";
+                      return (
+                        <button
+                          key={opt.credits}
+                          type="button"
+                          className={`itc-mobile-credit-pack${opt.popular ? " is-popular" : ""}${selectedTopUp?.credits === opt.credits ? " is-selected" : ""}`}
+                          onClick={() => purchaseCredits(opt.credits)}
+                          aria-label={`Buy ${opt.credits.toLocaleString()} credits for ${formatNaira(opt.naira)}`}
+                        >
+                          <span className="itc-mobile-pack-topline">
+                            <span className="itc-mobile-pack-type">{opt.credits >= 5000 ? "Creator pack" : "Credit top-up"}</span>
+                            {opt.popular && <span className="itc-mobile-pack-badge">Most popular</span>}
+                          </span>
+                          <span className="itc-mobile-pack-body">
+                            <span className="itc-mobile-pack-icon" aria-hidden="true"><MobileUiIcon name="bolt" size={19} /></span>
+                            <span className="itc-mobile-pack-info">
+                              <strong>{opt.credits.toLocaleString()} <small>credits</small></strong>
+                              <span>{formatLiveTimeFromCredits(opt.credits)} live <em>· approx.</em></span>
+                            </span>
+                            <span className="itc-mobile-pack-price">
+                              <strong>{formatNaira(opt.naira)}</strong>
+                              <span>≈ {formatUsdFromNaira(opt.naira)}</span>
+                            </span>
+                          </span>
+                          <span className="itc-mobile-pack-footer">
+                            <span className="itc-mobile-pack-perk"><MobileUiIcon name="check" size={14} />{unlockLabel}</span>
+                            <span className="itc-mobile-pack-buy">Buy now <MobileUiIcon name="arrow" size={15} /></span>
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div className="itc-mobile-payment-note">
+                    <span className="itc-mobile-payment-shield" aria-hidden="true"><MobileUiIcon name="shield" size={20} /></span>
+                    <div>
+                      <strong>Secure checkout with Flutterwave</strong>
+                      <p>Pay by card, USSD, or bank transfer. Credits are added automatically after a successful payment.</p>
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+          )}
+          {mobileWorkspace === "apps" && (
+            <div className="itc-mobile-apps-page">
+              <div className="itc-workspace-head">
+                <div>
+                  <span className="itc-workspace-eyebrow">Connections</span>
+                  <h2>Calling apps</h2>
+                  <p className="itc-workspace-sub">Open Telegram chats directly, or send your live room link through your favourite app.</p>
+                </div>
+              </div>
+
+              <div className="itc-apps-notice">
+                <MobileUiIcon name="shield" size={17} />
+                <span>Guests open your private link in a browser and see your live transformation.</span>
+              </div>
+
+              <div className="itc-apps-grid itc-call-apps-grid">
+                {MOBILE_CURATED_CALL_APPS.map((app) => {
+                  const isTelegram = app.packageName === "org.telegram.messenger";
+                  const isConnected = isTelegram && telegramConnected;
+                  return (
+                    <button
+                      key={app.packageName}
+                      type="button"
+                      className="itc-app-card itc-call-app-card"
+                      onClick={() => {
+                        setSelectedCallApp(app);
+                        setCallAppError("");
+                        openMobileTab("connect");
+                      }}
+                    >
+                      <span className="itc-app-card-top">
+                        <CallAppIcon app={app} size="md" preferBundled />
+                        <span className="itc-app-card-arrow" aria-hidden="true"><MobileUiIcon name="chevron" size={16} /></span>
+                      </span>
+                      <span className="itc-app-card-name">{app.label}</span>
+                      <span className={`itc-app-card-meta${isConnected ? " is-connected" : ""}`}>
+                        {isConnected ? "Connected · open chats" : isTelegram ? "Connect Telegram chats" : "Send live call link"}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+          {mobileWorkspace === "connect" && selectedCallApp && (
+            <div>
+              {selectedCallApp.packageName === "org.telegram.messenger" ? (
+                !telegramConnected ? (
+                  <div className="itc-connect-card">
+                    <div className="itc-workspace-head">
+                      <div className="itc-connect-title-with-icon">
+                        <CallAppIcon packageName="org.telegram.messenger" size="sm" preferBundled />
+                        <div>
+                          <span className="itc-workspace-eyebrow">Account sign in</span>
+                          <h2>Connect Telegram</h2>
+                          <p className="itc-workspace-sub">Sign in to open your Telegram chats and place calls inside InspireTech.</p>
+                        </div>
+                      </div>
+                      <button type="button" className="itc-mobile-back-btn" onClick={() => openMobileTab("apps")} aria-label="Back to calling apps">
+                        <MobileUiIcon name="back" size={17} />
+                        <span>Back</span>
+                      </button>
+                    </div>
+                    {telegramStatus && telegramStatus.configured === false && (
+                      <div className="itc-call-share-error">Telegram is not configured on the server yet (missing TELEGRAM_API_ID / TELEGRAM_API_HASH).</div>
+                    )}
+                    <div className="itc-connect-field">
+                      <label htmlFor="tg-phone">Phone number</label>
+                      <input id="tg-phone" type="tel" value={telegramHandle} onChange={(e) => setTelegramHandle(e.target.value)} placeholder="+2348012345678" />
+                      <span className="itc-call-guide-note">Use full international format with country code (for example +234...).</span>
+                    </div>
+                    <div className="itc-connect-field">
+                      <label htmlFor="tg-code">Login code</label>
+                      <input id="tg-code" type="text" inputMode="numeric" autoComplete="one-time-code" value={telegramCode} onChange={(e) => setTelegramCode(e.target.value)} placeholder="12345" />
+                    </div>
+                    {telegramNeedsPassword && (
+                      <div className="itc-connect-field">
+                        <label htmlFor="tg-password">2FA password</label>
+                        <input id="tg-password" type="password" value={telegramPassword} onChange={(e) => setTelegramPassword(e.target.value)} placeholder="Telegram password" />
+                      </div>
+                    )}
+                    <div className="itc-connect-actions">
+                      <button type="button" className="itc-btn itc-btn-secondary" disabled={telegramBusy || !telegramHandle.trim()} onClick={() => void sendTelegramCode(false)}>{telegramBusy ? "Please wait..." : "Send code"}</button>
+                      <button type="button" className="itc-btn itc-btn-secondary" disabled={telegramBusy || !telegramHandle.trim()} onClick={() => void sendTelegramCode(true)}>Send via SMS</button>
+                      <button type="button" className="itc-btn itc-btn-primary" disabled={telegramBusy || !telegramHandle.trim() || !telegramCode.trim()} onClick={() => void signInTelegram()}>{telegramBusy ? "Connecting..." : "Connect"}</button>
+                    </div>
+                    {callAppError && <div className="itc-call-share-error">{callAppError}</div>}
+                    {status && <div className="itc-call-share-status">{status}</div>}
+                  </div>
+                ) : (
+                  <>
+                    {selectedTelegramContact ? (
+                      <div className="itc-tg-shell">
+                        <div className="itc-tg-chat-header">
+                          <button type="button" className="itc-tg-icon-btn" onClick={() => setSelectedTelegramContact(null)} aria-label="Back to chats">&lsaquo;</button>
+                          <span className="itc-tg-avatar">{(selectedTelegramContact.name || "?").charAt(0)}</span>
+                          <div className="itc-tg-header-meta">
+                            <div className="itc-tg-chat-name">{selectedTelegramContact.name}</div>
+                            <div className="itc-tg-chat-sub">{selectedTelegramContact.username ? `@${selectedTelegramContact.username}` : "Telegram contact"}</div>
+                          </div>
+                          <button
+                            type="button"
+                            className="itc-tg-call-btn"
+                            disabled={telegramChatBusy}
+                            onClick={() => void startTelegramCall()}
+                            aria-label={`Call ${selectedTelegramContact.name}`}
+                          >
+                            {telegramChatBusy ? "Starting..." : "Call"}
+                          </button>
+                        </div>
+                        <div className="itc-tg-ref-bar">
+                          {imagePreview && <img src={imagePreview} alt="Studio reference" />}
+                          <span>{selectedFile ? `Live transformation reference: ${selectedFile.name}` : "Select a reference image in Studio to use in your call."}</span>
+                          {!selectedFile && <button type="button" className="itc-tg-link-btn" onClick={() => openMobileTab("studio")}>Studio</button>}
+                        </div>
+                        <div className="itc-tg-messages">
+                          {telegramMessages.length === 0 && <div className="itc-tg-empty">No messages in this chat yet.</div>}
+                          {telegramMessages.map((msg) => (
+                            <div key={msg.id} className={`itc-tg-bubble-row${msg.out ? " is-out" : ""}`}>
+                              <div className={`itc-tg-bubble${msg.out ? " is-out" : ""}`}>
+                                <div className="itc-tg-bubble-text">{msg.text}</div>
+                                <div className="itc-tg-bubble-time">{formatTelegramChatTime(msg.date, false)}</div>
+                              </div>
+                            </div>
+                          ))}
+                          <div ref={telegramMessagesEndRef} />
+                        </div>
+                        <form className="itc-tg-composer" onSubmit={(e) => { e.preventDefault(); void sendTelegramChatText(); }}>
+                          <input value={telegramDraft} onChange={(e) => setTelegramDraft(e.target.value)} placeholder="Message" aria-label="Telegram message" />
+                          <button type="submit" className="itc-tg-send-btn" disabled={telegramChatBusy || !telegramDraft.trim()}>Send</button>
+                        </form>
+                      </div>
+                    ) : (
+                      <div className="itc-tg-shell">
+                        <div className="itc-tg-list-header">
+                          <span className="itc-tg-avatar">{(telegramStatus?.account?.name || "T").charAt(0)}</span>
+                          <div className="itc-tg-header-meta">
+                            <div className="itc-tg-chat-name">Telegram</div>
+                            <div className="itc-tg-chat-sub">{telegramStatus?.account?.name || "Connected"}{telegramStatus?.account?.username ? ` @${telegramStatus.account.username}` : ""}</div>
+                          </div>
+                          <button type="button" className="itc-tg-link-btn" onClick={() => { setSelectedTelegramContact(null); openMobileTab("apps"); }}>Apps</button>
+                          <button type="button" className="itc-tg-link-btn" onClick={() => void loadTelegramContacts()}>Refresh</button>
+                          <button
+                            type="button"
+                            className="itc-tg-link-btn is-muted"
+                            onClick={async () => {
+                              try {
+                                await endTelegramCall();
+                                await telegramApi("/api/telegram/logout", { token: accessToken, method: "POST" });
+                                setTelegramConnected(false);
+                                setTelegramStatus({ configured: true, connected: false, account: null });
+                                setTelegramContacts([]);
+                                setSelectedTelegramContact(null);
+                                setTelegramMessages([]);
+                                setStatus("Telegram disconnected.");
+                              } catch (e) { setCallAppError(e.message); }
+                            }}
+                          >
+                            Logout
+                          </button>
+                        </div>
+                        <div className="itc-tg-search">
+                          <input value={telegramChatSearch} onChange={(e) => setTelegramChatSearch(e.target.value)} placeholder="Search" aria-label="Search Telegram chats" />
+                        </div>
+                        <div className="itc-tg-chat-list">
+                          {telegramContacts.filter((chat) => {
+                            const q = telegramChatSearch.trim().toLowerCase();
+                            return !q || `${chat.name || ""} ${chat.username || ""}`.toLowerCase().includes(q);
+                          }).map((chat) => (
+                            <button
+                              key={chat.id}
+                              type="button"
+                              className="itc-tg-chat-item"
+                              onClick={() => { setSelectedTelegramContact(chat); setTelegramMessages([]); setCallAppError(""); }}
+                            >
+                              <span className="itc-tg-avatar itc-tg-avatar-lg">{(chat.name || "?").charAt(0)}</span>
+                              <div className="itc-tg-chat-body">
+                                <div className="itc-tg-chat-top">
+                                  <span className="itc-tg-chat-name">{chat.name}</span>
+                                  <span className="itc-tg-chat-time">{formatTelegramChatTime(chat.lastDate, true)}</span>
+                                </div>
+                                <div className="itc-tg-chat-bottom">
+                                  <span className="itc-tg-chat-preview">{chat.lastOut ? "You: " : ""}{chat.lastMessage || "Open chat"}</span>
+                                  {chat.unreadCount > 0 && <span className="itc-tg-unread">{chat.unreadCount}</span>}
+                                </div>
+                              </div>
+                            </button>
+                          ))}
+                          {telegramContacts.length === 0 && <div className="itc-tg-empty">No recent private chats found. Tap Refresh.</div>}
+                        </div>
+                      </div>
+                    )}
+                    {telegramCall?.minimized && (
+                      <div className="itc-tg-minibar">
+                        <span>On call with {telegramCall.contact?.name}</span>
+                        <button type="button" className="itc-tg-link-btn" onClick={() => setTelegramCall((prev) => (prev ? { ...prev, minimized: false } : prev))}>Open</button>
+                        <button type="button" className="itc-tg-link-btn is-danger" onClick={() => void endTelegramCall()}>End</button>
+                      </div>
+                    )}
+                    {callAppError && <div className="itc-call-share-error" style={{ marginTop: 10 }}>{callAppError}</div>}
+                  </>
+                )
+              ) : (
+                <div className="itc-connect-card itc-provider-connect-card">
+                  <div className="itc-workspace-head">
+                    <div>
+                      <span className="itc-workspace-eyebrow">Live call invite</span>
+                      <h2>{selectedCallApp.label}</h2>
+                    </div>
+                    <button type="button" className="itc-mobile-back-btn" onClick={() => openMobileTab("apps")}>
+                      <MobileUiIcon name="back" size={17} />
+                      <span>Back</span>
+                    </button>
+                  </div>
+
+                  <div className="itc-provider-hero">
+                    <CallAppIcon app={selectedCallApp} size="lg" preferBundled />
+                    <div>
+                      <h3>Share your live look on {selectedCallApp.label}</h3>
+                      <p>InspireTech creates a private call room and opens {selectedCallApp.label} so you can send the invite.</p>
+                    </div>
+                  </div>
+
+                  <div className="itc-provider-steps">
+                    <div className="itc-provider-step">
+                      <span className={`itc-provider-step-icon${selectedFile ? " is-done" : ""}`}><MobileUiIcon name={selectedFile ? "check" : "image"} size={16} /></span>
+                      <div><strong>Prepare your reference</strong><p>{selectedFile ? "Reference photo ready" : "Upload a character reference in Studio"}</p></div>
+                    </div>
+                    <div className="itc-provider-step">
+                      <span className={`itc-provider-step-icon${isRunning ? " is-done" : ""}`}><MobileUiIcon name={isRunning ? "check" : "bolt"} size={16} /></span>
+                      <div><strong>Start live transformation</strong><p>{isRunning ? "Your transformation is already live" : "We’ll start it for you if it isn’t live yet"}</p></div>
+                    </div>
+                    <div className="itc-provider-step">
+                      <span className="itc-provider-step-icon"><MobileUiIcon name="arrow" size={16} /></span>
+                      <div><strong>Send with {selectedCallApp.label}</strong><p>Choose your chat in {selectedCallApp.label} and send the invite.</p></div>
+                    </div>
+                  </div>
+
+                  <div className="itc-connect-actions">
+                    <button
+                      type="button"
+                      className="itc-btn itc-btn-primary"
+                      onClick={() => {
+                        setCallLinkMode(isRunning ? "quick" : "guided");
+                        setCallLinkOpen(true);
+                      }}
+                    >
+                      <CallAppIcon app={selectedCallApp} size="xs" preferBundled />
+                      <span>{isRunning ? `Share live link via ${selectedCallApp.label}` : `Continue with ${selectedCallApp.label}`}</span>
+                    </button>
+                    {!selectedFile && (
+                      <button type="button" className="itc-btn itc-btn-secondary" onClick={() => openMobileTab("studio")}>
+                        Open Studio first
+                      </button>
+                    )}
+                  </div>
+                  <p className="itc-provider-footnote">Guests see your transformed feed when they open the link—no extra app download required.</p>
+                  {callAppError && <div className="itc-call-share-error">{callAppError}</div>}
+                </div>
+              )}
+            </div>
+          )}
+        </main>
+      ) : (
       <div
         style={proStudioShell ? undefined : styles.mainWorkspace}
         className={proStudioShell ? "itc-companion-body itc-companion-body-horizontal" : "itc-main-workspace"}
       >
+        {isMobileWebStudio && (
+          <div className="itc-mobile-studio-bar">
+            <div>
+              <span className="itc-workspace-eyebrow">Creator studio</span>
+              <h2>{isRunning ? "Live output" : "Prepare your look"}</h2>
+            </div>
+            <button type="button" className="itc-mobile-credit-chip" onClick={() => openMobileTab("credits")} aria-label="Buy credits">
+              <MobileUiIcon name="wallet" size={15} />
+              <span>{creditsLoaded ? credits.toLocaleString() : "…"}</span>
+            </button>
+          </div>
+        )}
         <aside
           style={proStudioShell ? undefined : styles.controlSidebar}
           className={proStudioShell ? "itc-companion-panel itc-sidebar" : "itc-sidebar"}
@@ -4697,8 +5696,8 @@ export default function App() {
           <div className={`${studioPanelSectionClass("credits")} itc-sidebar-section itc-sidebar-section-credits`}>
           <div style={styles.sectionCard} className="itc-card itc-section-card">
             <div className="itc-studio-card-title">
-              <span>{isMobileWebStudio ? "" : "💳 "}</span>
-              {isMobileWebStudio ? "Credits" : "Credit balance"}
+              {!isMobileWebStudio && <span aria-hidden="true">💳</span>}
+              <span>{isMobileWebStudio ? "Credits" : "Credit balance"}</span>
             </div>
             {ledgerUnreachable ? (
               <div style={styles.ledgerErrorNote}>
@@ -4714,7 +5713,7 @@ export default function App() {
                   </div>
                 ) : null}
                 <div style={styles.creditBalanceRow}>
-                  <span style={styles.creditBalanceNumber}>{creditsLoaded ? credits : "…"}</span>
+                  <span style={styles.creditBalanceNumber}>{creditsLoaded ? credits.toLocaleString() : "…"}</span>
                   {!isMobileWebStudio && (
                     <span style={styles.creditBalanceSub}>credits · {creditsLoaded ? formatUsdFromCredits(credits) : "—"}</span>
                   )}
@@ -4738,9 +5737,9 @@ export default function App() {
             <button
               style={styles.topUpButton}
               className="itc-btn itc-btn-topup"
-              onClick={() => setShowAddCredits(true)}
+              onClick={() => (isMobileWebStudio ? openMobileTab("credits") : setShowAddCredits(true))}
             >
-              {isTrialLocked ? (trialEnded ? "Buy a plan" : "Upgrade / buy plan") : "+ Add Credits"}
+              {isTrialLocked ? (trialEnded ? "Buy a plan" : "Upgrade / buy plan") : isMobileWebStudio ? "Buy credits" : "+ Add Credits"}
             </button>
           </div>
           </div>
@@ -4781,17 +5780,6 @@ export default function App() {
                 );
               })}
             </div>
-            <input
-              type="file"
-              ref={referenceSlotInputRef}
-              accept="image/*"
-              style={{ display: "none" }}
-              onChange={(e) => {
-                const file = e.target.files?.[0];
-                if (file) handleReferenceSlotUpload(pendingReferenceSlotRef.current, file);
-                e.target.value = "";
-              }}
-            />
           </div>
           </div>
           )}
@@ -4819,7 +5807,7 @@ export default function App() {
           </div>
           )}
 
-          {(!isMobileWebStudio || showAddCredits) && (
+          {!isMobileWebStudio && (
           <div className={`${studioPanelSectionClass("credits")} itc-sidebar-section itc-sidebar-section-topup`}>
           <div ref={creditSectionRef} style={{...styles.sectionCard, ...(showAddCredits ? styles.sectionCardAlert : {})}} className="itc-card itc-section-card">
             <div className="itc-studio-card-title">
@@ -5061,6 +6049,7 @@ export default function App() {
         </aside>
 
         <div className={proStudioShell ? "itc-companion-stage itc-studio-stage" : "itc-studio-stage"}>
+        {(!isMobileWebStudio || isRunning || callLinkOpen || mobileOutputFocus || Boolean(outputStream)) && (
         <main style={styles.outputCanvas} className="itc-output-canvas">
           <div style={styles.canvasControlBar} className={`itc-canvas-control-bar${isMobileWebStudio ? " itc-canvas-control-bar-mobile" : ""}`}>
             <div style={styles.canvasTitleGroup} className="itc-canvas-title-group">
@@ -5108,6 +6097,33 @@ export default function App() {
                   ? "Full screen output"
                   : "Pop out for OBS"}
               </button>
+              <button
+                type="button"
+                style={{...styles.actionButton, ...styles.popOutButton, opacity: !isRunning || !outputStream ? 0.5 : 1}}
+                className="itc-btn itc-btn-secondary"
+                onClick={() => {
+                  setCallLinkMode("quick");
+                  setCallLinkOpen(true);
+                }}
+                disabled={!isRunning || !outputStream}
+                title="Start your transformation first, then create a call link"
+              >
+                Create call link
+              </button>
+              {!isMobileWebStudio && (
+                <button
+                  type="button"
+                  style={{...styles.actionButton, ...styles.popOutButton}}
+                  className="itc-btn itc-btn-secondary"
+                  onClick={() => {
+                    setCallLinkMode("guided");
+                    setCallLinkOpen(true);
+                  }}
+                  title="Open guided call setup"
+                >
+                  Guided call
+                </button>
+              )}
             </div>
           </div>
 
@@ -5179,11 +6195,13 @@ export default function App() {
             </div>
           </div>
         </main>
+        )}
         </div>
 
         {proStudioShell && renderSceneRail()}
 
       </div>
+      )}
 
       {mobileOutputFocus && (
         <>
@@ -5193,49 +6211,208 @@ export default function App() {
             onTouchStart={revealTheaterControls}
             aria-hidden="true"
           />
-          <button
-            type="button"
-            className={`itc-btn itc-btn-stop itc-mobile-theater-stop itc-output-theater-stop${theaterControlsVisible ? "" : " itc-theater-controls-hidden"}`}
-            onClick={(event) => {
-              event.stopPropagation();
-              stopTransformation();
-            }}
-            onTouchStart={(event) => event.stopPropagation()}
-          >
-            Stop transformation
-          </button>
+          <div className="itc-mobile-theater-actions">
+            <button
+              type="button"
+              className="itc-btn itc-btn-stop itc-mobile-theater-btn"
+              onClick={(event) => {
+                event.stopPropagation();
+                stopTransformation();
+              }}
+              onTouchStart={(event) => event.stopPropagation()}
+            >
+              Stop transformation
+            </button>
+            {isRunning && (
+              <button
+                type="button"
+                className="itc-btn itc-btn-secondary itc-mobile-theater-btn"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  void exitOutputTheater();
+                  setCallLinkMode("quick");
+                  setCallLinkOpen(true);
+                }}
+                onTouchStart={(event) => event.stopPropagation()}
+              >
+                Call link
+              </button>
+            )}
+          </div>
         </>
       )}
 
-      {isMobileLayout && !mobileOutputFocus && (
-        <div className={`itc-mobile-action-dock${isMobileWebStudio ? " itc-mobile-action-dock-simple" : ""}`}>
-          <button
-            type="button"
-            className="itc-btn itc-btn-secondary"
-            onClick={() => setMobileControlsOpen((open) => !open)}
-          >
-            {mobileControlsOpen ? (isMobileWebStudio ? "Hide" : "Hide setup") : "Setup"}
-          </button>
-          <button
-            type="button"
-            className="itc-btn itc-btn-start"
-            onClick={startTransformation}
-            disabled={startBlocked}
-            title={weakNetwork ? networkQuality.message : undefined}
-          >
-            {isMobileWebStudio ? "Go live" : "Start"}
-          </button>
-          <button
-            type="button"
-            className="itc-btn itc-btn-stop"
-            onClick={stopTransformation}
-            disabled={!isRunning}
-          >
-            Stop
-          </button>
+      {isMobileLayout && !mobileOutputFocus && (!isMobileWebStudio || mobileWorkspace === "studio" || isRunning) && (
+        <div className={`itc-mobile-action-dock${isMobileWebStudio ? " itc-mobile-action-dock-simple" : ""}${isMobileWebStudio && isRunning ? " itc-mobile-action-dock-live" : ""}`}>
+          {isMobileWebStudio ? (
+            isRunning ? (
+              mobileWorkspace === "studio" ? (
+                <>
+                  <button type="button" className="itc-btn itc-btn-stop" onClick={stopTransformation}>Stop</button>
+                  <button
+                    type="button"
+                    className="itc-btn itc-btn-secondary"
+                    onClick={() => { setCallLinkMode("quick"); setCallLinkOpen(true); }}
+                  >
+                    Call link
+                  </button>
+                  <button type="button" className="itc-btn itc-btn-secondary" onClick={() => setMobileControlsOpen((open) => !open)}>
+                    {mobileControlsOpen ? "Hide setup" : "Setup"}
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button type="button" className="itc-btn itc-btn-secondary" onClick={() => openMobileTab("studio")}>View live</button>
+                  <button
+                    type="button"
+                    className="itc-btn itc-btn-secondary"
+                    onClick={() => { setCallLinkMode("quick"); setCallLinkOpen(true); }}
+                  >
+                    Call link
+                  </button>
+                  <button type="button" className="itc-btn itc-btn-stop" onClick={stopTransformation}>Stop</button>
+                </>
+              )
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="itc-btn itc-btn-start"
+                  onClick={startTransformation}
+                  disabled={startBlocked}
+                  title={!selectedFile ? "Choose a reference photo first" : credits <= 0 ? "Top up your credits to go live" : weakNetwork ? networkQuality.message : undefined}
+                >
+                  Go live
+                </button>
+                <button type="button" className="itc-btn itc-btn-secondary" onClick={() => openMobileTab("apps")}>
+                  Calling apps
+                </button>
+              </>
+            )
+          ) : (
+            <>
+              <button type="button" className="itc-btn itc-btn-secondary" onClick={() => setMobileControlsOpen((open) => !open)}>
+                {mobileControlsOpen ? "Hide setup" : "Setup"}
+              </button>
+              <button type="button" className="itc-btn itc-btn-start" onClick={startTransformation} disabled={startBlocked}>
+                Start
+              </button>
+              <button type="button" className="itc-btn itc-btn-stop" onClick={stopTransformation} disabled={!isRunning}>
+                Stop
+              </button>
+              <button
+                type="button"
+                className="itc-btn itc-btn-secondary"
+                onClick={() => {
+                  if (isRunning) {
+                    setCallLinkMode("quick");
+                    setCallLinkOpen(true);
+                  } else {
+                    openMobileTab("apps");
+                  }
+                }}
+              >
+                {isRunning ? "Call link" : "Calling apps"}
+              </button>
+            </>
+          )}
         </div>
       )}
     </div>
+    {/* Canonical output sink for AliRTC: always mounted, never display:none, so the
+        transformed stream is never lost when switching tabs or opening a call. */}
+    <video
+      ref={outputCaptureVideoRef}
+      autoPlay
+      playsInline
+      muted
+      aria-hidden="true"
+      style={{ position: "fixed", left: 0, bottom: 0, width: 2, height: 2, opacity: 0, pointerEvents: "none" }}
+    />
+    {isMobileWebStudio && mobileWorkspace !== "studio" && (
+      <video ref={outputVideoRef} autoPlay playsInline muted style={{ position: "fixed", left: 0, bottom: 0, width: 2, height: 2, opacity: 0, pointerEvents: "none" }} aria-hidden="true" />
+    )}
+    {telegramCall && !telegramCall.minimized && (
+      <div className="itc-tg-call-screen">
+        <div className="itc-tg-call-blank" />
+        <video
+          ref={telegramCallVideoRef}
+          autoPlay
+          playsInline
+          muted
+          className="itc-tg-call-image"
+          style={{ display: outputStream ? "block" : "none" }}
+        />
+        <div className="itc-tg-call-top">
+          <span className="itc-tg-avatar">{(telegramCall.contact?.name || "?").charAt(0)}</span>
+          <div className="itc-tg-header-meta">
+            <div className="itc-tg-chat-name">{telegramCall.contact?.name}</div>
+            <div className="itc-tg-chat-sub">{telegramCall.statusText || "Ringing on Telegram..."}</div>
+          </div>
+          <button
+            type="button"
+            className="itc-tg-call-min-btn"
+            onClick={() => setTelegramCall((prev) => (prev ? { ...prev, minimized: true } : prev))}
+          >
+            Chat
+          </button>
+        </div>
+        <div className="itc-tg-pip">
+          <img
+            ref={telegramRemoteImgRef}
+            alt="Recipient camera"
+            style={{ display: telegramRemoteReady ? "block" : "none" }}
+          />
+          {!telegramRemoteReady && (
+            <div className="itc-tg-pip-empty">
+              <span className="itc-tg-avatar itc-tg-avatar-lg">{(telegramCall.contact?.name || "?").charAt(0)}</span>
+            </div>
+          )}
+          <span className="itc-tg-pip-label">{telegramCall.contact?.name || "Recipient"}</span>
+        </div>
+        <div className="itc-tg-call-bottom">
+          <div className="itc-tg-call-ref">
+            <span>{telegramCall.statusText || "Ringing on Telegram..."}</span>
+          </div>
+          <button type="button" className="itc-btn itc-btn-stop itc-tg-call-end" onClick={() => void endTelegramCall()}>
+            {["ended", "declined", "busy", "missed", "error"].includes(telegramCall.status) ? "Close" : "End call"}
+          </button>
+        </div>
+      </div>
+    )}
+    <input
+      type="file"
+      ref={referenceSlotInputRef}
+      accept="image/*"
+      style={{ display: "none" }}
+      onChange={(e) => {
+        const file = e.target.files?.[0];
+        if (file) handleReferenceSlotUpload(pendingReferenceSlotRef.current, file);
+        e.target.value = "";
+      }}
+    />
+    <CallLinkShare
+      open={callLinkOpen}
+      onClose={() => setCallLinkOpen(false)}
+      accessToken={accessToken}
+      transformedStream={outputStream}
+      isRunning={isRunning}
+      sceneLabel={callSceneLabel}
+      mode={callLinkMode}
+      referenceSlots={referenceSlots}
+      selectedFile={selectedFile}
+      onSelectReference={selectReferenceSlot}
+      onUploadReference={(index) => {
+        if (index === undefined || index === null) {
+          openNextReferenceSlot();
+          return;
+        }
+        openReferenceSlot(index);
+      }}
+      onStartTransformation={startTransformation}
+      startDisabled={startBlocked}
+      initialPackageName={mobileWorkspace === "connect" ? selectedCallApp?.packageName || "" : ""}
+    />
     {renderAppUpdateModal()}
     </>
   );
@@ -5423,5 +6600,13 @@ const styles = {
   overlayText: { fontSize: "0.9375rem", fontWeight: "600", fontFamily: fd, color: c.textMuted, marginBottom: "4px" },
   overlaySubtext: { fontSize: "0.8125rem", color: c.textDim, lineHeight: 1.55, textAlign: "center", maxWidth: "320px", padding: "0 16px" },
 };
+
+
+
+
+
+
+
+
 
 

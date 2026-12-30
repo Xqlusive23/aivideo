@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Joining InspireTech call…</title>
+    <style>
+      html, body { margin: 0; height: 100%; background: #05060b; color: #f6f7fb; font-family: system-ui, sans-serif; display: grid; place-items: center; }
+    </style>
+  </head>
+  <body>
+    <p>Joining the live transformation…</p>
+    <script>
+      (function () {
+        var match = window.location.pathname.match(/\/c\/([A-Za-z0-9_-]{8,32})\/?$/);
+        if (match) {
+          window.location.replace('/#/call/' + encodeURIComponent(match[1]));
+        } else {
+          window.location.replace('/');
+        }
+      })();
+    </script>
+  </body>
+</html>

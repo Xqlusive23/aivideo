@@ -7,12 +7,14 @@
     "node": ">=22.5.0"
   },
   "scripts": {
-    "start": "node --env-file-if-exists=.env server.js"
+    "start": "node --env-file-if-exists=.env server.js",
+    "dev": "node --watch --watch-path=server.js --watch-path=telegramBridge.js --watch-path=callRooms.js --env-file-if-exists=.env server.js"
   },
   "dependencies": {
     "cors": "^2.8.5",
     "express": "^4.19.2",
     "multer": "^1.4.5-lts.1",
+    "telegram": "^2.26.22",
     "ws": "^8.23.1"
   }
 }

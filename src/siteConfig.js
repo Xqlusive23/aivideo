@@ -137,6 +137,13 @@ export const WINDOWS_DOWNLOAD_FALLBACK =
 export const WINDOWS_DOWNLOAD_URL =
   import.meta.env?.VITE_WINDOWS_DOWNLOAD_URL || WINDOWS_DOWNLOAD_FALLBACK;
 
+// GitHub Releases hosts the APK binary (public/*.apk is gitignored, so hosting it
+// from Vercel's public/ folder 404s on fresh deploys). Never mark this release as
+// "Latest" on GitHub so releases/latest stays pointed at the Windows installer.
+export const ANDROID_DOWNLOAD_URL =
+  import.meta.env?.VITE_ANDROID_DOWNLOAD_URL ||
+  "https://github.com/Xqlusive23/aivideo/releases/download/android-latest/InspireTech.apk";
+
 export const SITE_NAME = "InspireTech";
 export const SITE_TAGLINE = "Real-time AI video transformation for live calls";
 export const LOGO_SRC = `${import.meta.env.BASE_URL}logo.png`;

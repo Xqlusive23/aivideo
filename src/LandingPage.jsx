@@ -10,7 +10,13 @@ import {
   getPricingTierFeatures,
 } from "./pricing.js";
 import { SITE_TAGLINE } from "./siteConfig";
-import { Reveal, Showcase, WindowsDownloadButton, useIsMobileDevice } from "./site/ui.jsx";
+import {
+  AndroidDownloadButton,
+  Reveal,
+  Showcase,
+  WindowsDownloadButton,
+  useIsMobileDevice,
+} from "./site/ui.jsx";
 
 const FEATURES = [
   {
@@ -112,6 +118,7 @@ export default function LandingPage() {
                   className="site-btn site-btn--ghost"
                   disabled={isMobileDevice}
                 />
+                <AndroidDownloadButton className="site-btn site-btn--ghost" />
                 <Link to="/features" className="site-btn site-btn--ghost">
                   See how it works
                 </Link>
@@ -273,6 +280,7 @@ export default function LandingPage() {
               <Link to="/download" className="site-btn site-btn--ghost">
                 Download for Windows
               </Link>
+              <AndroidDownloadButton className="site-btn site-btn--ghost" />
             </div>
           </Reveal>
         </div>

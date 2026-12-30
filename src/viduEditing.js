@@ -96,6 +96,8 @@ export class ViduEditingController {
     token,
     creation,
     deviceId,
+    videoWidth,
+    videoHeight,
     audioEnabled = true,
     audioDeviceId,
     localVideo,
@@ -111,6 +113,9 @@ export class ViduEditingController {
     this.liveId = creation.live.id;
     this.renderUid = creation.render_uid;
     this.deviceId = deviceId || null;
+    this.videoWidth = Number(videoWidth) || 0;
+    this.videoHeight = Number(videoHeight) || 0;
+    this.cameraConfigTimer = null;
     this.audioEnabled = audioEnabled !== false;
     this.audioDeviceId = audioDeviceId || null;
     this.localVideo = localVideo || null;
@@ -222,9 +227,22 @@ export class ViduEditingController {
     await engine.setDefaultSubscribeAllRemoteVideoStreams(true);
     if (this.ended) throw new Error("Vidu session was stopped.");
 
-    if (this.deviceId) {
+    const portraitCapture = this.videoWidth > 0 && this.videoHeight > 0;
+    const cameraConfig = portraitCapture
+      ? {
+          width: this.videoWidth,
+          height: this.videoHeight,
+          frameRate: 30,
+          bitrate: 2000,
+          ...(this.deviceId ? { deviceId: this.deviceId } : { cameraDirection: 1 }),
+        }
+      : this.deviceId
+      ? { deviceId: this.deviceId }
+      : null;
+
+    if (cameraConfig) {
       try {
-        await engine.setCameraCapturerConfiguration({ deviceId: this.deviceId });
+        await engine.setCameraCapturerConfiguration(cameraConfig);
       } catch (err) {
         this.onEvent({
           event: "local_preview_warning",
@@ -269,6 +287,19 @@ export class ViduEditingController {
     await engine.publishLocalVideoStream(true);
     if (this.audioEnabled) {
       await engine.publishLocalAudioStream(true);
+    }
+    if (portraitCapture && cameraConfig) {
+      try {
+        await engine.setCameraCapturerConfiguration(cameraConfig);
+      } catch {
+        /* keep publishing */
+      }
+      clearTimeout(this.cameraConfigTimer);
+      this.cameraConfigTimer = setTimeout(() => {
+        if (!this.ended && this.engine === engine) {
+          engine.setCameraCapturerConfiguration(cameraConfig).catch(() => {});
+        }
+      }, 1000);
     }
     this.mediaReady = true;
     this.onEvent({
@@ -395,6 +426,8 @@ export class ViduEditingController {
   }
 
   async _cleanupMedia() {
+    clearTimeout(this.cameraConfigTimer);
+    this.cameraConfigTimer = null;
     const engine = this.engine;
     this.engine = null;
     if (!engine) return;
@@ -415,6 +448,8 @@ export async function startViduEditing({
   imageUrl,
   editingType,
   deviceId,
+  videoWidth,
+  videoHeight,
   audioEnabled = true,
   audioDeviceId,
   localVideo,
@@ -433,6 +468,8 @@ export async function startViduEditing({
     token,
     creation,
     deviceId,
+    videoWidth,
+    videoHeight,
     audioEnabled,
     audioDeviceId,
     localVideo,

@@ -7,10 +7,15 @@
     "dev": "vite",
     "build": "vite build",
     "build:desktop": "npm run dist --prefix aivideo-companion",
+    "build:android": "npm run build && npx cap sync android",
+    "android:open": "npx cap open android",
     "lint": "eslint .",
     "preview": "vite preview"
   },
   "dependencies": {
+    "@capacitor/android": "^7.6.11",
+    "@capacitor/cli": "^7.6.11",
+    "@capacitor/core": "^7.6.11",
     "@fal-ai/client": "^1.10.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
@@ -22,6 +27,7 @@
     "@types/react-dom": "^19.0.0",
     "@vitejs/plugin-react": "^4.3.0",
     "eslint": "^9.0.0",
+    "eslint-plugin-react": "^7.37.5",
     "eslint-plugin-react-hooks": "^5.0.0",
     "eslint-plugin-react-refresh": "^0.4.18",
     "globals": "^15.0.0",

@@ -1,0 +1,13 @@
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "com.inspiretech.mobile",
+      "sha256_cert_fingerprints": [
+        "43:45:04:1B:22:45:C8:75:2E:FF:2F:78:A6:7F:91:3B:43:C9:1C:84:E7:1F:3F:F3:1E:2B:68:2C:76:40:59:2B",
+        "8A:C8:6D:43:38:90:55:A2:F3:1C:B7:D2:1A:2C:22:32:37:96:67:BE:41:41:9F:00:15:4E:7C:98:B6:F5:9C:00"
+      ]
+    }
+  }
+]

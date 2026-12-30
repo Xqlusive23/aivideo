@@ -1,0 +1,20 @@
+{
+  "appId": "com.inspiretech.mobile",
+  "appName": "InspireTech",
+  "webDir": "dist",
+  "bundledWebRuntime": false,
+  "server": {
+    "androidScheme": "https",
+    "allowNavigation": [
+      "aivideo-production-db98.up.railway.app",
+      "*.inspirestream.xyz",
+      "wa.me",
+      "t.me"
+    ]
+  },
+  "android": {
+    "allowMixedContent": false,
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false
+  }
+}

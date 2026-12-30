@@ -23,6 +23,8 @@ import { fileURLToPath } from "url";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "crypto";
 import { WebSocket, WebSocketServer } from "ws";
+import { createCallRoomManager } from "./callRooms.js";
+import { registerTelegramRoutes } from "./telegramBridge.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -36,6 +38,8 @@ try {
 
 const PORT = process.env.PORT || 3002;
 const FRONTEND_URL = process.env.FRONTEND_URL || "http://localhost:5173";
+const CALL_LINK_BASE_URL =
+  process.env.CALL_LINK_BASE_URL || FRONTEND_URL || "https://www.inspirestream.xyz";
 const ALLOWED_ORIGINS = new Set(
   [
     FRONTEND_URL,
@@ -43,6 +47,11 @@ const ALLOWED_ORIGINS = new Set(
     "https://inspirestream.xyz",
     "http://localhost:5173",
     "http://127.0.0.1:5173",
+    // Capacitor native shells (Android WebView origin is https://localhost)
+    "https://localhost",
+    "http://localhost",
+    "capacitor://localhost",
+    "ionic://localhost",
   ].filter(Boolean)
 );
 const CREDITS_PER_SECOND = Number(process.env.CREDITS_PER_SECOND || 2);
@@ -629,6 +638,8 @@ app.post("/api/webhooks/flutterwave", express.raw({ type: "application/json" }),
 // handles the body first; the global parser then sees it already parsed.
 app.use("/api/vidu", express.json({ limit: "30mb" }));
 
+app.use("/api/telegram/call/frame", express.raw({ type: "image/jpeg", limit: "4mb" }));
+app.use("/api/telegram", express.json({ limit: "20mb" }));
 app.use(express.json());
 
 function normalizePlatformScope(platform) {
@@ -698,6 +709,15 @@ function requireToken(req, res, next) {
   req.user = user;
   next();
 }
+
+const callRooms = createCallRoomManager({
+  db,
+  requireToken,
+  callLinkBaseUrl: CALL_LINK_BASE_URL,
+});
+callRooms.registerRoutes(app);
+
+registerTelegramRoutes(app, { db, requireToken });
 
 function requireVoiceChangerAccess(req, res, next) {
   if (hasVoiceChangerAccess(req.token)) return next();
@@ -1843,6 +1863,7 @@ function safeViduJson(text) {
 }
 
 function handleViduUpgrade(request, socket, head) {
+  if (callRooms.handleUpgrade(request, socket, head)) return;
   let url;
   try {
     url = new URL(request.url, "http://localhost");
@@ -1891,3 +1912,5 @@ const httpServer = app.listen(PORT, () => {
 });
 
 httpServer.on("upgrade", handleViduUpgrade);
+
+

@@ -1,6 +1,6 @@
 import React from "react";
 import { Link } from "react-router-dom";
-import { Reveal, WindowsDownloadButton, useIsMobileDevice } from "./ui.jsx";
+import { AndroidDownloadButton, Reveal, WindowsDownloadButton, useIsMobileDevice } from "./ui.jsx";
 
 const INCLUDED = [
   "Virtual camera → InspireTech Camera",
@@ -54,6 +54,7 @@ export default function SiteDownload() {
                 className="site-btn site-btn--primary"
                 disabled={isMobileDevice}
               />
+              <AndroidDownloadButton className="site-btn site-btn--primary" />
               <Link to="/app" className="site-btn site-btn--ghost">
                 Or use the web studio
               </Link>
@@ -112,6 +113,7 @@ export default function SiteDownload() {
                 className="site-btn site-btn--primary"
                 disabled={isMobileDevice}
               />
+              <AndroidDownloadButton className="site-btn site-btn--primary" />
               <Link to="/access" className="site-btn site-btn--ghost">
                 Request access
               </Link>

@@ -1,4 +1,22 @@
 {
+  "headers": [
+    {
+      "source": "/.well-known/assetlinks.json",
+      "headers": [
+        {
+          "key": "Content-Type",
+          "value": "application/json"
+        }
+      ]
+    }
+  ],
+  "redirects": [
+    {
+      "source": "/InspireTech.apk",
+      "destination": "https://github.com/Xqlusive23/aivideo/releases/download/android-latest/InspireTech.apk",
+      "permanent": false
+    }
+  ],
   "rewrites": [
     {
       "source": "/admin",
@@ -7,6 +25,10 @@
     {
       "source": "/admin/",
       "destination": "/admin.html"
+    },
+    {
+      "source": "/c/:roomId",
+      "destination": "/c-redirect.html"
     },
     {
       "source": "/api/:path*",

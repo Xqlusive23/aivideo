@@ -1,6 +1,6 @@
 import React from "react";
 import { Link } from "react-router-dom";
-import { Reveal, Showcase } from "./ui.jsx";
+import { AndroidDownloadButton, Reveal, Showcase } from "./ui.jsx";
 
 const DETAILS = [
   {
@@ -186,6 +186,7 @@ export default function SiteFeatures() {
               <Link to="/download" className="site-btn site-btn--ghost">
                 Download for Windows
               </Link>
+              <AndroidDownloadButton className="site-btn site-btn--ghost" />
             </div>
           </Reveal>
         </div>

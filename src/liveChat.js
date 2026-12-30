@@ -8,7 +8,7 @@ export function isLiveChatEnabled() {
 
 function runWhenTawkReady(action) {
   if (typeof window === "undefined") return;
-  if (window.Tawk_API?.maximize) {
+  if (window.__tawkLoaded && window.Tawk_API?.maximize) {
     action();
     return;
   }
@@ -22,7 +22,16 @@ export function initLiveChat() {
   window.Tawk_API = window.Tawk_API || {};
   const priorOnLoad = window.Tawk_API.onLoad;
   window.Tawk_API.onLoad = function onTawkLoad() {
+    window.__tawkLoaded = true;
     if (typeof priorOnLoad === "function") priorOnLoad();
+    if (document.documentElement.classList.contains("itc-livechat-hidden")) {
+      try {
+        window.Tawk_API?.hideWidget?.();
+        window.Tawk_API?.minimize?.();
+      } catch {
+        // ignore widget state errors
+      }
+    }
     while (pendingActions.length) {
       const action = pendingActions.shift();
       try {
@@ -83,6 +92,7 @@ export function openLiveChat(message) {
       window.Tawk_API.setAttributes({ accessRequest: text }, () => {});
     }
     // Temporarily show so maximize works even when studio has the bubble hidden.
+    document.documentElement.classList.remove("itc-livechat-hidden");
     try {
       window.Tawk_API?.showWidget?.();
     } catch {
