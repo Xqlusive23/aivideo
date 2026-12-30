@@ -224,8 +224,22 @@ export default function SignalWorkspace({ accessToken, onStatusChange, onBack })
               <img src={qr} alt="Signal linked device QR code" />
             ) : (
               <div className="itc-wa-qr-loading">
-                <span>{statusInfo?.runtime === "installing" || !statusInfo?.runtime ? "Starting Signal runtime…" : busy ? "Generating QR…" : "Preparing QR…"}</span>
-                <small>{statusInfo?.runtime === "installing" ? "First start downloads signal-cli (~30s)" : "One moment"}</small>
+                <span>
+                  {statusInfo?.runtime === "external_required"
+                    ? "Cloud sidecar setup needed"
+                    : statusInfo?.runtime === "installing" || !statusInfo?.runtime
+                    ? "Starting Signal runtime…"
+                    : busy
+                    ? "Generating QR…"
+                    : "Preparing QR…"}
+                </span>
+                <small>
+                  {statusInfo?.runtime === "external_required"
+                    ? "Set SIGNAL_EXTERNAL_URL on backend"
+                    : statusInfo?.runtime === "installing"
+                    ? "First start downloads signal-cli (~30s)"
+                    : "One moment"}
+                </small>
               </div>
             )}
           </div>

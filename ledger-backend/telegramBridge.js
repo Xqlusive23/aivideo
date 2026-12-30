@@ -17,8 +17,8 @@ const SIDECAR_KEY = process.env.TELEGRAM_SIDECAR_KEY || crypto.randomBytes(24).t
 
 // Runtime dir lives on the persistent Volume (beside ledger.db / Railway volume mount)
 // so Python venvs and ffmpeg never exhaust Railway's small ephemeral filesystem.
-import { APP_RUNTIMES_DIR } from "./runtimePaths.js";
-const RUNTIME_BASE_DIR = process.env.TG_RUNTIME_DIR || APP_RUNTIMES_DIR;
+import { APP_RUNTIMES_DIR, getFreeMb, attachSafeLogStream } from "./runtimePaths.js";
+const RUNTIME_BASE_DIR = process.env.TG_RUNTIME_DIR || (IS_WIN ? ROOT_DIR : APP_RUNTIMES_DIR);
 const VENV_DIR = IS_WIN ? path.join(ROOT_DIR, ".venv-telegram") : path.join(RUNTIME_BASE_DIR, ".venv-telegram");
 const STANDALONE_PY_DIR = path.join(RUNTIME_BASE_DIR, "python312");
 const DEPS_MARKER = path.join(VENV_DIR, ".telegram-deps-ok");
@@ -140,6 +140,11 @@ export async function ensureFfmpegBinary() {
 }
 
 async function ensureLinuxTelegramRuntime() {
+  fs.mkdirSync(RUNTIME_BASE_DIR, { recursive: true });
+  const freeBefore = getFreeMb(RUNTIME_BASE_DIR);
+  if (freeBefore >= 0 && freeBefore < 420) {
+    throw new Error(`Disk budget guard stopped Telegram Python runtime install (${freeBefore}MB free). Free disk space to run Telegram locally.`);
+  }
   const venvPython = path.join(VENV_DIR, "bin", "python");
   if (fs.existsSync(venvPython) && fs.existsSync(DEPS_MARKER) && (await verifyPythonImports(venvPython))) {
     return venvPython;
@@ -232,7 +237,7 @@ async function ensureSidecar() {
     const pathEnv = [...pathDirs, process.env.PATH || ""].filter(Boolean).join(path.delimiter);
 
     const logPath = path.join(ROOT_DIR, "tg-sidecar.log");
-    const logStream = fs.createWriteStream(logPath, { flags: "a" });
+    const logStream = attachSafeLogStream(fs.createWriteStream(logPath, { flags: "a" }));
     const tailLines = [];
     const recordOutput = (chunk) => {
       for (const line of String(chunk).split(/\r?\n/)) {

@@ -10,13 +10,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ensureFfmpegBinary } from "./telegramBridge.js";
-import { APP_RUNTIMES_DIR } from "./runtimePaths.js";
+import { APP_RUNTIMES_DIR, getFreeMb, attachSafeLogStream } from "./runtimePaths.js";
 
 const runFile = promisify(execFile);
 const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const WA_SOURCE_DIR = path.join(ROOT_DIR, "wa-runtime");
-// Install WhatsApp npm packages onto the persistent Volume (never fill ephemeral disk).
-const WA_RUNTIME_DIR = path.join(APP_RUNTIMES_DIR, "wa");
+// On Windows reuse local pre-installed wa-runtime; on Linux install into /tmp (never beside DB).
+const WA_RUNTIME_DIR = process.platform === "win32" ? WA_SOURCE_DIR : path.join(APP_RUNTIMES_DIR, "wa");
 const SIDECAR_PORT = Number(process.env.WA_SIDECAR_PORT || 3004);
 const SIDECAR_BASE = (process.env.WA_SIDECAR_URL || `http://127.0.0.1:${SIDECAR_PORT}`).replace(/\/$/, "");
 const SIDECAR_KEY = process.env.WA_SIDECAR_KEY || crypto.randomBytes(24).toString("hex");
@@ -85,8 +85,12 @@ async function ensureWaDeps() {
 
   if (npmInstallPromise) return npmInstallPromise;
   npmInstallPromise = (async () => {
-    console.log("[whatsapp] Installing isolated WhatsApp runtime packages (on persistent runtime dir)...");
-    const npmCache = path.join(APP_RUNTIMES_DIR, ".npm-cache");
+    const freeBefore = getFreeMb(WA_RUNTIME_DIR);
+    if (freeBefore >= 0 && freeBefore < 300) {
+      throw new Error(`Disk budget guard stopped WhatsApp runtime install (${freeBefore}MB free).`);
+    }
+    console.log("[whatsapp] Installing isolated WhatsApp runtime packages...");
+    const npmCache = path.join(APP_RUNTIMES_DIR, ".npm-cache-wa");
     const args = ["install", "--no-audit", "--no-fund", "--omit=dev", "--cache", npmCache];
     const runNpm = async () => {
       try {
@@ -142,7 +146,7 @@ async function ensureSidecar() {
     fs.mkdirSync(WA_DATA_DIR, { recursive: true });
 
     const logPath = path.join(ROOT_DIR, "wa-sidecar.log");
-    const logStream = fs.createWriteStream(logPath, { flags: "a" });
+    const logStream = attachSafeLogStream(fs.createWriteStream(logPath, { flags: "a" }));
     const tailLines = [];
     const recordOutput = (chunk) => {
       for (const line of String(chunk).split(/\r?\n/)) {
