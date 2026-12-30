@@ -3,6 +3,11 @@ import { Link, useNavigate } from "react-router-dom";
 import AccessGate from "./AccessGate.jsx";
 import CallLinkShare, { CallAppIcon } from "./CallLinkShare.jsx";
 import { KNOWN_CALL_APPS, MOBILE_CALL_APP_PACKAGES } from "./callApps.js";
+import {
+  CallAppsDirectory,
+  TelegramConnectWorkspace,
+  ExternalCallAppWorkspace,
+} from "./CallAppsWorkspace.jsx";
 import { telegramApi } from "./telegram.js";
 import "./telegramChat.css";
 import { LogoLockup } from "./Logo.jsx";
@@ -4002,7 +4007,8 @@ export default function App() {
       setStatus(data?.isCodeViaApp
         ? "Code was sent inside your Telegram app (not SMS). Open Telegram to read it, or tap Send via SMS."
         : `SMS code requested for ${data?.phone || telegramHandle}. Enter it below.`);
-    } catch (e) { setCallAppError(e.message || "Failed to send Telegram code."); setStatus("Telegram code not sent."); }
+      return true;
+    } catch (e) { setCallAppError(e.message || "Failed to send Telegram code."); setStatus("Telegram code not sent."); return false; }
     finally { setTelegramBusy(false); }
   };
 
@@ -4016,10 +4022,12 @@ export default function App() {
       setTelegramPassword("");
       setStatus("Telegram connected.");
       await loadTelegramContacts();
+      return true;
     } catch (e) {
       if (e?.data?.passwordRequired) setTelegramNeedsPassword(true);
       setCallAppError(e.message || "Failed to connect Telegram.");
       setStatus("Telegram connection failed.");
+      return false;
     } finally { setTelegramBusy(false); }
   };
 
@@ -5467,101 +5475,38 @@ export default function App() {
             </div>
           )}
           {mobileWorkspace === "apps" && (
-            <div className="itc-mobile-apps-page">
-              <div className="itc-workspace-head">
-                <div>
-                  <span className="itc-workspace-eyebrow">Connections</span>
-                  <h2>Calling apps</h2>
-                  <p className="itc-workspace-sub">Open Telegram chats directly, or send your live room link through your favourite app.</p>
-                </div>
-              </div>
-
-              <div className="itc-apps-notice">
-                <MobileUiIcon name="shield" size={17} />
-                <span>Guests open your private link in a browser and see your live transformation.</span>
-              </div>
-
-              <div className="itc-apps-grid itc-call-apps-grid">
-                {MOBILE_CURATED_CALL_APPS.map((app) => {
-                  const isTelegram = app.packageName === "org.telegram.messenger";
-                  const isConnected = isTelegram && telegramConnected;
-                  return (
-                    <button
-                      key={app.packageName}
-                      type="button"
-                      className="itc-app-card itc-call-app-card"
-                      onClick={() => {
-                        setSelectedCallApp(app);
-                        setCallAppError("");
-                        openMobileTab("connect");
-                      }}
-                    >
-                      <span className="itc-app-card-top">
-                        <CallAppIcon app={app} size="md" preferBundled />
-                        <span className="itc-app-card-arrow" aria-hidden="true"><MobileUiIcon name="chevron" size={16} /></span>
-                      </span>
-                      <span className="itc-app-card-name">{app.label}</span>
-                      <span className={`itc-app-card-meta${isConnected ? " is-connected" : ""}`}>
-                        {isConnected ? "Connected · open chats" : isTelegram ? "Connect Telegram chats" : "Send live call link"}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
+            <CallAppsDirectory
+              apps={MOBILE_CURATED_CALL_APPS}
+              telegramConnected={telegramConnected}
+              isRunning={isRunning}
+              selectedFile={selectedFile}
+              onSelectApp={(app) => {
+                setSelectedCallApp(app);
+                setCallAppError("");
+                openMobileTab("connect");
+              }}
+            />
           )}
           {mobileWorkspace === "connect" && selectedCallApp && (
             <div>
               {selectedCallApp.packageName === "org.telegram.messenger" ? (
                 !telegramConnected ? (
-                  <div className="itc-connect-card">
-                    <div className="itc-workspace-head">
-                      <div className="itc-connect-title-with-icon">
-                        <CallAppIcon packageName="org.telegram.messenger" size="sm" preferBundled />
-                        <div>
-                          <span className="itc-workspace-eyebrow">Account sign in</span>
-                          <h2>Connect Telegram</h2>
-                          <p className="itc-workspace-sub">Sign in to open your Telegram chats and place calls inside InspireTech.</p>
-                        </div>
-                      </div>
-                      <button type="button" className="itc-mobile-back-btn" onClick={() => openMobileTab("apps")} aria-label="Back to calling apps">
-                        <MobileUiIcon name="back" size={17} />
-                        <span>Back</span>
-                      </button>
-                    </div>
-                    {telegramStatus && telegramStatus.configured === false && (
-                      <div className="itc-call-share-error">
-                        <div>{telegramStatus.error || "Telegram is not configured on the server yet (missing TELEGRAM_API_ID / TELEGRAM_API_HASH)."}</div>
-                        {telegramStatus.unreachable && (
-                          <button type="button" className="itc-tg-link-btn" style={{ marginTop: 8 }} onClick={() => void loadTelegramStatus()}>
-                            Retry connection
-                          </button>
-                        )}
-                      </div>
-                    )}
-                    <div className="itc-connect-field">
-                      <label htmlFor="tg-phone">Phone number</label>
-                      <input id="tg-phone" type="tel" value={telegramHandle} onChange={(e) => setTelegramHandle(e.target.value)} placeholder="+2348012345678" />
-                      <span className="itc-call-guide-note">Use full international format with country code (for example +234...).</span>
-                    </div>
-                    <div className="itc-connect-field">
-                      <label htmlFor="tg-code">Login code</label>
-                      <input id="tg-code" type="text" inputMode="numeric" autoComplete="one-time-code" value={telegramCode} onChange={(e) => setTelegramCode(e.target.value)} placeholder="12345" />
-                    </div>
-                    {telegramNeedsPassword && (
-                      <div className="itc-connect-field">
-                        <label htmlFor="tg-password">2FA password</label>
-                        <input id="tg-password" type="password" value={telegramPassword} onChange={(e) => setTelegramPassword(e.target.value)} placeholder="Telegram password" />
-                      </div>
-                    )}
-                    <div className="itc-connect-actions">
-                      <button type="button" className="itc-btn itc-btn-secondary" disabled={telegramBusy || !telegramHandle.trim()} onClick={() => void sendTelegramCode(false)}>{telegramBusy ? "Please wait..." : "Send code"}</button>
-                      <button type="button" className="itc-btn itc-btn-secondary" disabled={telegramBusy || !telegramHandle.trim()} onClick={() => void sendTelegramCode(true)}>Send via SMS</button>
-                      <button type="button" className="itc-btn itc-btn-primary" disabled={telegramBusy || !telegramHandle.trim() || !telegramCode.trim()} onClick={() => void signInTelegram()}>{telegramBusy ? "Connecting..." : "Connect"}</button>
-                    </div>
-                    {callAppError && <div className="itc-call-share-error">{callAppError}</div>}
-                    {status && <div className="itc-call-share-status">{status}</div>}
-                  </div>
+                  <TelegramConnectWorkspace
+                    handle={telegramHandle}
+                    setHandle={setTelegramHandle}
+                    code={telegramCode}
+                    setCode={setTelegramCode}
+                    password={telegramPassword}
+                    setPassword={setTelegramPassword}
+                    busy={telegramBusy}
+                    needsPassword={telegramNeedsPassword}
+                    statusInfo={telegramStatus}
+                    callAppError={callAppError}
+                    onSendCode={sendTelegramCode}
+                    onSignIn={signInTelegram}
+                    onRetryStatus={loadTelegramStatus}
+                    onBack={() => { setCallAppError(""); openMobileTab("apps"); }}
+                  />
                 ) : (
                   <>
                     {selectedTelegramContact ? (
@@ -5681,62 +5626,18 @@ export default function App() {
                   </>
                 )
               ) : (
-                <div className="itc-connect-card itc-provider-connect-card">
-                  <div className="itc-workspace-head">
-                    <div>
-                      <span className="itc-workspace-eyebrow">Live call invite</span>
-                      <h2>{selectedCallApp.label}</h2>
-                    </div>
-                    <button type="button" className="itc-mobile-back-btn" onClick={() => openMobileTab("apps")}>
-                      <MobileUiIcon name="back" size={17} />
-                      <span>Back</span>
-                    </button>
-                  </div>
-
-                  <div className="itc-provider-hero">
-                    <CallAppIcon app={selectedCallApp} size="lg" preferBundled />
-                    <div>
-                      <h3>Share your live look on {selectedCallApp.label}</h3>
-                      <p>InspireTech creates a private call room and opens {selectedCallApp.label} so you can send the invite.</p>
-                    </div>
-                  </div>
-
-                  <div className="itc-provider-steps">
-                    <div className="itc-provider-step">
-                      <span className={`itc-provider-step-icon${selectedFile ? " is-done" : ""}`}><MobileUiIcon name={selectedFile ? "check" : "image"} size={16} /></span>
-                      <div><strong>Prepare your reference</strong><p>{selectedFile ? "Reference photo ready" : "Upload a character reference in Studio"}</p></div>
-                    </div>
-                    <div className="itc-provider-step">
-                      <span className={`itc-provider-step-icon${isRunning ? " is-done" : ""}`}><MobileUiIcon name={isRunning ? "check" : "bolt"} size={16} /></span>
-                      <div><strong>Start live transformation</strong><p>{isRunning ? "Your transformation is already live" : "We’ll start it for you if it isn’t live yet"}</p></div>
-                    </div>
-                    <div className="itc-provider-step">
-                      <span className="itc-provider-step-icon"><MobileUiIcon name="arrow" size={16} /></span>
-                      <div><strong>Send with {selectedCallApp.label}</strong><p>Choose your chat in {selectedCallApp.label} and send the invite.</p></div>
-                    </div>
-                  </div>
-
-                  <div className="itc-connect-actions">
-                    <button
-                      type="button"
-                      className="itc-btn itc-btn-primary"
-                      onClick={() => {
-                        setCallLinkMode(isRunning ? "quick" : "guided");
-                        setCallLinkOpen(true);
-                      }}
-                    >
-                      <CallAppIcon app={selectedCallApp} size="xs" preferBundled />
-                      <span>{isRunning ? `Share live link via ${selectedCallApp.label}` : `Continue with ${selectedCallApp.label}`}</span>
-                    </button>
-                    {!selectedFile && (
-                      <button type="button" className="itc-btn itc-btn-secondary" onClick={() => openMobileTab("studio")}>
-                        Open Studio first
-                      </button>
-                    )}
-                  </div>
-                  <p className="itc-provider-footnote">Guests see your transformed feed when they open the link—no extra app download required.</p>
-                  {callAppError && <div className="itc-call-share-error">{callAppError}</div>}
-                </div>
+                <ExternalCallAppWorkspace
+                  app={selectedCallApp}
+                  isRunning={isRunning}
+                  selectedFile={selectedFile}
+                  imagePreview={imagePreview}
+                  onBack={() => { setCallAppError(""); openMobileTab("apps"); }}
+                  onOpenStudio={() => openMobileTab("studio")}
+                  onOpenRoomLink={() => {
+                    setCallLinkMode(isRunning ? "quick" : "guided");
+                    setCallLinkOpen(true);
+                  }}
+                />
               )}
             </div>
           )}
