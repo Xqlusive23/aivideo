@@ -6477,7 +6477,7 @@ html.itc-desktop-app body {
     padding: 0 0 4px !important;
   }
 
-  .itc-mobile-web.itc-app-mobile .itc-fixed-output {
+  .itc-mobile-web.itc-app-mobile:not(.itc-mobile-theater):not(.itc-output-theater) .itc-fixed-output {
     width: min(100%, 300px) !important;
     border-radius: 20px !important;
   }
@@ -6802,4 +6802,32 @@ html.itc-desktop-app body {
     transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
+}
+
+/* Final full-screen theater guarantees (placed last so mobile card sizing never shrinks it). */
+.itc-app.itc-mobile-theater .itc-fixed-output,
+.itc-app.itc-output-theater .itc-fixed-output {
+  position: fixed !important;
+  inset: 0 !important;
+  width: 100vw !important;
+  height: 100dvh !important;
+  max-width: none !important;
+  max-height: none !important;
+  aspect-ratio: auto !important;
+  border: 0 !important;
+  border-radius: 0 !important;
+  box-shadow: none !important;
+  overflow: hidden !important;
+  background: #000 !important;
+}
+
+.itc-app.itc-app-mobile.itc-mobile-theater .itc-main-workspace {
+  max-width: none !important;
+  gap: 0 !important;
+}
+
+.itc-app.itc-mobile-theater .itc-fixed-output video.itc-output-video {
+  width: 100% !important;
+  height: 100% !important;
+  object-fit: cover !important;
 }

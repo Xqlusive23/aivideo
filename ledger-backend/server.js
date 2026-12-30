@@ -24,7 +24,7 @@ import { DatabaseSync } from "node:sqlite";
 import { randomUUID } from "crypto";
 import { WebSocket, WebSocketServer } from "ws";
 import { createCallRoomManager } from "./callRooms.js";
-import { registerTelegramRoutes, getTelegramBridgeState } from "./telegramBridge.js";
+import { registerTelegramRoutes, getTelegramDiagnostics } from "./telegramBridge.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -1060,7 +1060,7 @@ app.delete("/api/admin/tokens/:token", (req, res) => {
 // Lightweight access check for frequent client polling (revoke detection).
 // Lightweight ping for client network checks (no auth).
 app.get("/api/health", (_req, res) => {
-  res.json({ ok: true, telegramSidecar: getTelegramBridgeState() });
+  res.json({ ok: true, ...getTelegramDiagnostics() });
 });
 
 app.get("/api/access-check", requireToken, (req, res) => {

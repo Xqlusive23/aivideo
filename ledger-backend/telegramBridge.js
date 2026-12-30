@@ -39,6 +39,24 @@ let spawnPromise = null;
 let runtimePromise = null;
 let sidecarChild = null;
 let lastHealthOkAt = 0;
+let lastCallStatus = "";
+let lastTelegramError = "";
+
+function sanitizeBridgeError(value) {
+  return String(value || "")
+    .replace(/\b\d{7,}\b/g, "<id>")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 240);
+}
+
+export function getTelegramDiagnostics() {
+  return {
+    telegramSidecar: getTelegramBridgeState(),
+    telegramCallStatus: lastCallStatus,
+    telegramLastError: lastTelegramError,
+  };
+}
 
 export function getTelegramBridgeState() {
   if (process.env.TELEGRAM_SIDECAR_URL) return "external";
@@ -290,7 +308,16 @@ export function registerTelegramRoutes(app, { requireToken }) {
       try {
         data = JSON.parse(text);
       } catch {
+        lastTelegramError = "Telegram service returned an invalid response.";
         return res.status(502).json({ error: "Telegram service returned an invalid response." });
+      }
+      if (subpath === "/call/status" && data?.call?.status) {
+        lastCallStatus = String(data.call.status);
+      }
+      if (data?.call?.error) {
+        lastTelegramError = sanitizeBridgeError(data.call.error);
+      } else if (!r.ok && r.status !== 401 && data?.error) {
+        lastTelegramError = sanitizeBridgeError(`${subpath}: ${data.error}`);
       }
       return res.status(r.status).json(data);
     } catch (e) {
@@ -298,6 +325,7 @@ export function registerTelegramRoutes(app, { requireToken }) {
       const message = isTimeout
         ? "Telegram server took too long to respond. Please try again."
         : e?.message || "Could not reach the Telegram service.";
+      lastTelegramError = sanitizeBridgeError(`${subpath}: ${message}`);
       return res.status(isTimeout ? 504 : 502).json({ error: message });
     }
   };

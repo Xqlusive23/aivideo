@@ -4099,8 +4099,9 @@ export default function App() {
         if (["ended", "declined", "busy", "missed", "error"].includes(st)) {
           terminal = true;
           suppressMobileTheaterRef.current = false;
+          if (st === "error") setCallAppError(detail);
           stopTransformationRef.current?.();
-          window.setTimeout(() => setTelegramCall(null), 3200);
+          window.setTimeout(() => setTelegramCall(null), st === "error" ? 5000 : 3200);
         }
       } catch { /* keep polling */ }
     };
@@ -4250,7 +4251,7 @@ export default function App() {
       video.srcObject = outputStream || null;
     }
     if (outputStream) video.play?.().catch(() => {});
-  }, [outputStream, isMobileWebStudio, mobileWorkspace]);
+  }, [outputStream, isMobileWebStudio, mobileWorkspace, mobileOutputFocus]);
 
   const startTransformation = async () => {
     // isRunning is React state — it doesn't update synchronously, so a fast
@@ -4336,6 +4337,12 @@ export default function App() {
     }
     trialSessionCapRef.current =
       isTrialAccountRef.current && !allowPurchaseRef.current ? TRIAL_MAX_SESSION_SECONDS : 0;
+    // On mobile web studio, make sure the Studio output <video> is mounted before
+    // theater mode opens so the transformed stream renders on the full screen.
+    if (isMobileWebStudio && mobileWorkspace !== "studio" && !suppressMobileTheaterRef.current) {
+      setMobileTab("studio");
+      setMobileWorkspace("studio");
+    }
     setRunningState(true);
     setStatus("HANDSHAKING WITH VIDU REALTIME EDITING...");
 
@@ -5523,6 +5530,11 @@ export default function App() {
                             {telegramChatBusy ? "Starting..." : "Call"}
                           </button>
                         </div>
+                        {callAppError && (
+                          <div className="itc-call-share-error" style={{ margin: "8px 12px 0" }}>
+                            {callAppError}
+                          </div>
+                        )}
                         <div className="itc-tg-ref-bar">
                           {imagePreview && <img src={imagePreview} alt="Studio reference" />}
                           <span>{selectedFile ? `Live transformation reference: ${selectedFile.name}` : "Select a reference image in Studio to use in your call."}</span>
@@ -5612,7 +5624,7 @@ export default function App() {
                         <button type="button" className="itc-tg-link-btn is-danger" onClick={() => void endTelegramCall()}>End</button>
                       </div>
                     )}
-                    {callAppError && <div className="itc-call-share-error" style={{ marginTop: 10 }}>{callAppError}</div>}
+
                   </>
                 )
               ) : (

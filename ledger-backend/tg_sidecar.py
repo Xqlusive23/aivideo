@@ -453,7 +453,8 @@ class UserSession:
             self.call_state.update(status="ended", error="Call ended.", updatedAt=now_ms())
         except Exception as exc:
             log.exception("P2P call failed")
-            self.call_state.update(status="error", error=friendly_error(exc, "Telegram call failed."), updatedAt=now_ms())
+            fallback_msg = f"{type(exc).__name__}: Telegram call failed" if not str(exc).strip() else str(exc).strip()
+            self.call_state.update(status="error", error=friendly_error(exc, fallback_msg)[:240], updatedAt=now_ms())
         finally:
             self.call_task = None
 
@@ -765,7 +766,8 @@ async def handle_call_start(request):
         return web.json_response(result)
     except Exception as e:
         log.exception("call/start failed")
-        return json_error(friendly_error(e, "Could not start Telegram call."), 400)
+        fallback_msg = f"{type(e).__name__}: Could not start Telegram call" if not str(e).strip() else str(e).strip()
+        return json_error(friendly_error(e, fallback_msg)[:240], 400)
 
 
 async def handle_call_frame(request):
