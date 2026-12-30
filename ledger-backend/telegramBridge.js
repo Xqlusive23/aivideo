@@ -40,7 +40,14 @@ let runtimePromise = null;
 let sidecarChild = null;
 let lastHealthOkAt = 0;
 let lastCallStatus = "";
+let lastCallReason = "";
 let lastTelegramError = "";
+const callEvents = [];
+
+function recordCallEvent(ev) {
+  callEvents.push({ t: new Date().toISOString().slice(11, 23), ...ev });
+  if (callEvents.length > 24) callEvents.shift();
+}
 
 function sanitizeBridgeError(value) {
   return String(value || "")
@@ -54,7 +61,9 @@ export function getTelegramDiagnostics() {
   return {
     telegramSidecar: getTelegramBridgeState(),
     telegramCallStatus: lastCallStatus,
+    telegramCallReason: lastCallReason,
     telegramLastError: lastTelegramError,
+    telegramCallEvents: callEvents.slice(-12),
   };
 }
 
@@ -283,6 +292,12 @@ async function ensureSidecar() {
 export function registerTelegramRoutes(app, { requireToken }) {
   void ensureSidecar().catch((e) => console.warn("[telegram] Sidecar warmup failed:", e.message));
   const proxy = (subpath, method = "GET", timeoutMs = 45000) => async (req, res) => {
+    if (subpath === "/call/end") {
+      recordCallEvent({ ev: "client_end", reason: sanitizeBridgeError(req.body?.reason || "unspecified") });
+    }
+    if (subpath === "/call/start") {
+      recordCallEvent({ ev: "start_request" });
+    }
     try {
       await ensureSidecar();
       const url = new URL(`${SIDECAR_BASE}/internal${subpath}`);
@@ -309,11 +324,27 @@ export function registerTelegramRoutes(app, { requireToken }) {
         lastTelegramError = "Telegram service returned an invalid response.";
         return res.status(502).json({ error: "Telegram service returned an invalid response." });
       }
-      if (subpath === "/call/status" && data?.call?.status) {
-        lastCallStatus = String(data.call.status);
-      }
-      if (data?.call?.error) {
-        lastTelegramError = sanitizeBridgeError(data.call.error);
+      if (subpath === "/call/status" && data?.call) {
+        const st = String(data.call.status || "");
+        const rs = sanitizeBridgeError(data.call.reason || "");
+        const er = data.call.error ? sanitizeBridgeError(data.call.error) : "";
+        const prev = callEvents[callEvents.length - 1];
+        if (st !== lastCallStatus || rs !== lastCallReason || (er && prev?.error !== er)) {
+          recordCallEvent({ ev: "status", status: st, ...(rs ? { reason: rs } : {}), ...(er ? { error: er } : {}) });
+        }
+        lastCallStatus = st;
+        lastCallReason = rs;
+        if (er) lastTelegramError = er;
+      } else if (subpath === "/call/start" || subpath === "/call/end") {
+        const st = String(data?.status || "");
+        if (st) {
+          lastCallStatus = st;
+          recordCallEvent({ ev: subpath.slice(6) + "_result", status: st });
+        }
+        if (data?.error) {
+          lastTelegramError = sanitizeBridgeError(`${subpath}: ${data.error}`);
+          recordCallEvent({ ev: subpath.slice(6) + "_error", error: lastTelegramError });
+        }
       } else if (!r.ok && r.status !== 401 && data?.error) {
         lastTelegramError = sanitizeBridgeError(`${subpath}: ${data.error}`);
       }
@@ -324,6 +355,7 @@ export function registerTelegramRoutes(app, { requireToken }) {
         ? "Telegram server took too long to respond. Please try again."
         : e?.message || "Could not reach the Telegram service.";
       lastTelegramError = sanitizeBridgeError(`${subpath}: ${message}`);
+      recordCallEvent({ ev: "bridge_error", error: lastTelegramError });
       return res.status(isTimeout ? 504 : 502).json({ error: message });
     }
   };

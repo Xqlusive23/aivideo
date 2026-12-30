@@ -3000,7 +3000,7 @@ body {
   }
 
   .itc-app-mobile.itc-mobile-web .itc-fixed-output .itc-output-video {
-    object-fit: cover !important;
+    object-fit: contain !important;
   }
 
   .itc-prompt-dock-header {
@@ -3399,7 +3399,7 @@ body {
 
 .itc-app-mobile.itc-output-theater .itc-fixed-output video,
 .itc-app-mobile.itc-mobile-theater .itc-fixed-output video {
-  object-fit: cover !important;
+  object-fit: contain !important;
 }
 
 .itc-mobile-theater-tap-layer {
@@ -6829,5 +6829,5 @@ html.itc-desktop-app body {
 .itc-app.itc-mobile-theater .itc-fixed-output video.itc-output-video {
   width: 100% !important;
   height: 100% !important;
-  object-fit: cover !important;
+  object-fit: contain !important;
 }

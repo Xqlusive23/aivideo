@@ -583,6 +583,7 @@ export default function App() {
   const telegramMessagesEndRef = useRef(null);
   const telegramCallVideoRef = useRef(null);
   const suppressMobileTheaterRef = useRef(false);
+  const lastTransformFailRef = useRef("");
   const [status, setStatus] = useState("SYSTEM STANDBY");
   const [selectedFile, setSelectedFile] = useState(null);
   const [imagePreview, setImagePreview] = useState(null);
@@ -4032,7 +4033,7 @@ export default function App() {
 
   const endTelegramCall = useCallback(async () => {
     try {
-      await telegramApi("/api/telegram/call/end", { token: accessToken, method: "POST", body: {} });
+      await telegramApi("/api/telegram/call/end", { token: accessToken, method: "POST", body: { reason: "user_end" } });
     } catch { /* ignore */ }
     suppressMobileTheaterRef.current = false;
     stopTransformationRef.current?.();
@@ -4061,11 +4062,16 @@ export default function App() {
       setTelegramCall((prev) => (prev ? { ...prev, status: "ringing", statusText: "Ringing on Telegram..." } : prev));
       await transformStart;
       if (!isRunningRef.current) {
-        throw new Error("Live transformation did not start. Check credits, reference image, or studio status.");
+        throw new Error(
+          lastTransformFailRef.current
+            ? `Live transformation did not start: ${lastTransformFailRef.current}`
+            : "Live transformation did not start. Check credits, reference image, or studio status."
+        );
       }
     } catch (e) {
-      setCallAppError(e?.message || "Could not start Telegram call.");
-      try { await telegramApi("/api/telegram/call/end", { token: accessToken, method: "POST", body: {} }); } catch { /* ignore */ }
+      const msg = e?.message || "Could not start Telegram call.";
+      setCallAppError(msg);
+      try { await telegramApi("/api/telegram/call/end", { token: accessToken, method: "POST", body: { reason: msg } }); } catch { /* ignore */ }
       stopTransformationRef.current?.();
       setTelegramCall(null);
       suppressMobileTheaterRef.current = false;
@@ -4260,18 +4266,22 @@ export default function App() {
     // we commit to starting, not on the next render.
     if (isRunning || startInProgressRef.current) return;
     startInProgressRef.current = true;
+    lastTransformFailRef.current = "";
 
     if (!selectedFile) {
+      lastTransformFailRef.current = "No reference photo selected.";
       setStatus("ERROR: CONFIGURATION INCOMPLETE — UPLOAD A REFERENCE PHOTO");
       startInProgressRef.current = false;
       return;
     }
     if (ledgerUnreachable) {
+      lastTransformFailRef.current = "Ledger backend unreachable.";
       setStatus("LEDGER BACKEND UNREACHABLE — CHECK IT'S RUNNING");
       startInProgressRef.current = false;
       return;
     }
     if (networkChecked && networkQuality.level === NETWORK_QUALITY.POOR) {
+      lastTransformFailRef.current = "Network quality is poor (weak connection check).";
       setStatus("WEAK NETWORK — FIX CONNECTION BEFORE STARTING");
       startInProgressRef.current = false;
       return;
@@ -4282,6 +4292,7 @@ export default function App() {
     if (isMobileWebStudio && !mobileCameraPrimed) {
       const primed = await primeMobileCamera();
       if (!primed) {
+        lastTransformFailRef.current = "Camera permission not granted or camera unavailable on this device.";
         startInProgressRef.current = false;
         return;
       }
@@ -4294,11 +4305,13 @@ export default function App() {
       const res = await fetch(`${LEDGER_URL}/api/access-check`, { headers: authHeaders() });
       const data = await res.json().catch(() => ({}));
       if (res.status === 401) {
+        lastTransformFailRef.current = "Access token rejected (401).";
         handleTokenRejected("Your access token was rejected. Please re-enter it.");
         startInProgressRef.current = false;
         return;
       }
       if (res.status === 403) {
+        lastTransformFailRef.current = "Access token revoked on mobile (403).";
         handleTokenRejected(
           await readRejectedMessage(
             res,
@@ -4312,6 +4325,7 @@ export default function App() {
       syncTierAccessFromLedger(data);
       setCredits(data.credits ?? 0);
       if ((data.credits ?? 0) <= 0) {
+        lastTransformFailRef.current = "Out of credits (balance is 0).";
         setStatus(
           (data.isTrial || isTrialAccountRef.current) && !allowPurchaseRef.current
             ? "TRIAL ENDED — MESSAGE WHATSAPP TO PURCHASE"
@@ -4322,6 +4336,7 @@ export default function App() {
         return;
       }
     } catch (err) {
+      lastTransformFailRef.current = `Ledger access check failed: ${err?.message || "network error"}`;
       console.error("Failed to verify credits before start:", err);
       setStatus("LEDGER BACKEND UNREACHABLE — CHECK IT'S RUNNING");
       setLedgerUnreachable(true);
@@ -4354,6 +4369,7 @@ export default function App() {
         firstFrameBillingCancelRef.current = armFirstFrameBilling();
       }
     } catch (viduErr) {
+      lastTransformFailRef.current = viduErr?.message || String(viduErr || "Vidu session failed");
       console.error(viduErr);
       const sid = billingSessionIdRef.current;
       billingSessionIdRef.current = null;

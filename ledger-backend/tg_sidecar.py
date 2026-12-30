@@ -429,12 +429,12 @@ class UserSession:
             pass
 
     async def _run_call(self, chat_id_int, stream, peer_chat_id):
-        self.call_state = {"status": "ringing", "chatId": str(peer_chat_id), "error": "", "updatedAt": now_ms()}
+        self.call_state = {"status": "ringing", "chatId": str(peer_chat_id), "error": "", "reason": "play_started", "updatedAt": now_ms()}
         try:
             calls = await self.ensure_calls()
             await calls.play(chat_id_int, stream, CallConfig(timeout=60))
             if self.call_state.get("status") not in ("ended",):
-                self.call_state.update(status="active", error="", updatedAt=now_ms())
+                self.call_state.update(status="active", error="", reason="play_returned", updatedAt=now_ms())
                 try:
                     rec = RecordStream(camera=True)
                     media_desc = await StreamParams.get_record_params(rec)
@@ -442,19 +442,19 @@ class UserSession:
                 except Exception as se:
                     log.warning("Incoming video sink setup failed: %s", se)
         except asyncio.CancelledError:
-            self.call_state.update(status="ended", updatedAt=now_ms())
+            self.call_state.update(status="ended", reason="task_cancelled", updatedAt=now_ms())
         except CallBusy:
-            self.call_state.update(status="busy", error="Contact is busy on another call.", updatedAt=now_ms())
+            self.call_state.update(status="busy", error="Contact is busy on another call.", reason="CallBusy", updatedAt=now_ms())
         except CallDeclined:
-            self.call_state.update(status="declined", error="Call declined.", updatedAt=now_ms())
+            self.call_state.update(status="declined", error="Call declined.", reason="CallDeclined", updatedAt=now_ms())
         except TimedOutAnswer:
-            self.call_state.update(status="missed", error="No answer.", updatedAt=now_ms())
+            self.call_state.update(status="missed", error="No answer.", reason="TimedOutAnswer", updatedAt=now_ms())
         except CallDiscarded:
-            self.call_state.update(status="ended", error="Call ended.", updatedAt=now_ms())
+            self.call_state.update(status="ended", error="Call ended.", reason="CallDiscarded", updatedAt=now_ms())
         except Exception as exc:
             log.exception("P2P call failed")
             fallback_msg = f"{type(exc).__name__}: Telegram call failed" if not str(exc).strip() else str(exc).strip()
-            self.call_state.update(status="error", error=friendly_error(exc, fallback_msg)[:240], updatedAt=now_ms())
+            self.call_state.update(status="error", error=friendly_error(exc, fallback_msg)[:240], reason=type(exc).__name__, updatedAt=now_ms())
         finally:
             self.call_task = None
 
@@ -463,7 +463,7 @@ class UserSession:
         if not await client.is_user_authorized():
             raise RuntimeError("Telegram not connected.")
         if self.call_state.get("status") in ("ringing", "active"):
-            await self.end_p2p_call()
+            await self.end_p2p_call("replaced_by_new_call")
 
         await self.close_frame_clients()
         self.remote_jpeg = b""
@@ -505,8 +505,8 @@ class UserSession:
         self.call_task = asyncio.create_task(self._run_call(chat_id_int, stream, chat_id))
         return {"ok": True, "status": "ringing"}
 
-    async def end_p2p_call(self):
-        self.call_state.update(status="ended", updatedAt=now_ms())
+    async def end_p2p_call(self, reason="api_end"):
+        self.call_state.update(status="ended", reason=str(reason or "api_end")[:240], updatedAt=now_ms())
         chat_id_str = str(self.call_state.get("chatId") or "")
         if self.calls and chat_id_str:
             try:
@@ -662,7 +662,7 @@ async def handle_logout(request):
     token = request["user_token"]
     s = await get_session(token)
     try:
-        await s.end_p2p_call()
+        await s.end_p2p_call("logout")
         if s.client and s.client.is_connected() and await s.client.is_user_authorized():
             try:
                 await s.client.log_out()
@@ -784,7 +784,8 @@ async def handle_call_frame(request):
 
 async def handle_call_end(request):
     s = await get_session(request["user_token"])
-    return web.json_response(await s.end_p2p_call())
+    b = await body_json(request)
+    return web.json_response(await s.end_p2p_call(b.get("reason") or "api_end"))
 
 
 async def handle_remote_frame(request):
@@ -820,7 +821,7 @@ def build_app():
     async def on_shutdown(app):
         for s in list(sessions.values()):
             try:
-                await s.end_p2p_call()
+                await s.end_p2p_call("sidecar_shutdown")
                 await s.disconnect_all()
             except Exception:
                 pass
