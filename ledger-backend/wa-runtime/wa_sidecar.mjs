@@ -25,6 +25,9 @@ import {
   StreamType,
   VideoStreamType,
   CallStatus,
+  splitNalUnits,
+  NalUnitType,
+  nalType,
 } from "baileys-voip";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -214,6 +217,17 @@ function mergeChats(session, chats) {
   }
 }
 
+// Matches baileys-voip reference tester backpressure threshold.
+const VIDEO_INPUT_MAX = 256 * 1024;
+
+function isIdrAccessUnit(buf) {
+  try {
+    return splitNalUnits(buf).some((nal) => nalType(nal) === NalUnitType.Idr);
+  } catch {
+    return false;
+  }
+}
+
 function clearCallPumps(session) {
   const c = session.callRuntime;
   if (!c) return;
@@ -222,11 +236,89 @@ function clearCallPumps(session) {
   if (c.audioTimer) clearInterval(c.audioTimer);
   try { c.videoPlayer?.stop(); } catch {}
   try { c.audioPlayer?.stop(); } catch {}
+  try { c.h264Input?.destroy(); } catch {}
   try { c.jpegReadable?.destroy(); } catch {}
   try { c.audioReadable?.destroy(); } catch {}
   if (c.remoteProc) {
     try { c.remoteProc.stdin?.end(); } catch {}
     try { c.remoteProc.kill("SIGKILL"); } catch {}
+  }
+}
+
+// Reference-tested backpressure + keyframe synchronization for H.264 Annex-B units:
+// drops stale queued frames when over VIDEO_INPUT_MAX and refuses non-IDR frames
+// until input drains and a fresh IDR arrives so the peer's decoder never desyncs.
+function pushH264ToCall(session, buf) {
+  if (!buf || !buf.length || buf.length > 512 * 1024) return { queued: false, idr: false };
+  const input = session.callRuntime?.h264Input;
+  if (!input || input.destroyed) return { queued: false, idr: false };
+  const idr = isIdrAccessUnit(buf);
+  if (session.videoInputFull) {
+    if (input.readableLength > 0) return { queued: false, idr };
+    if (!idr) return { queued: false, idr };
+    session.videoInputFull = false;
+  } else if (input.readableLength > VIDEO_INPUT_MAX) {
+    session.videoInputFull = true;
+    return { queued: false, idr };
+  }
+  input.push(buf);
+  session.framesReceived = (session.framesReceived || 0) + 1;
+  if (idr) {
+    session.framesIdrReceived = (session.framesIdrReceived || 0) + 1;
+    session.lastIdrAt = nowMs();
+  }
+  return { queued: true, idr };
+}
+
+// Backwards compatibility for older APK/web clients that POST image/jpeg instead
+// of pre-encoded WebCodecs H.264. Uses mpjpeg MIME framing (never image2pipe).
+function feedLegacyJpegFrame(session, raw) {
+  session.latestJpeg = raw;
+  session.framesReceived = (session.framesReceived || 0) + 1;
+  const call = session.currentCall;
+  if (!call) return;
+
+  if (!session.callRuntime?.jpegFallback && session.callRuntime) {
+    try {
+      const oldInput = session.callRuntime.h264Input;
+      const oldPlayer = session.callRuntime.videoPlayer;
+      if (oldInput) { try { oldInput.destroy(); } catch {} }
+      if (oldPlayer) { try { oldPlayer.stop(); } catch {} }
+
+      const jpegReadable = new Readable({ read() {} });
+      const timer = setInterval(() => {
+        if (!session.latestJpeg || jpegReadable.destroyed) return;
+        if (jpegReadable.readableLength < 400 * 1024) jpegReadable.push(mpjpegWrap(session.latestJpeg));
+      }, 83);
+      if (session.latestJpeg?.length) jpegReadable.push(mpjpegWrap(session.latestJpeg));
+
+      const legacyVp = createVideoPlayer({ behaviors: { noSubscriber: "play" } });
+      legacyVp.on("error", (err) => {
+        session.mediaError = `Legacy JPEG video encoder error: ${cleanLogText(err?.message || err, 150)}`;
+        log("legacy videoPlayer error:", session.mediaError);
+      });
+      call.subscribe(legacyVp);
+      legacyVp.play(createVideoResource(jpegReadable, {
+        width: 540,
+        height: 960,
+        fps: 12,
+        inputType: VideoStreamType.Arbitrary,
+        inputArgs: ["-f", "mpjpeg", "-r", "12"],
+      }));
+      session.callRuntime.videoPlayer = legacyVp;
+      session.callRuntime.jpegReadable = jpegReadable;
+      session.callRuntime.timer = timer;
+      session.callRuntime.jpegFallback = true;
+      log("switched call video to legacy JPEG fallback for old client");
+    } catch (e) {
+      session.mediaError = `Legacy JPEG fallback failed: ${cleanLogText(e?.message || e, 140)}`;
+      log("legacy fallback setup failed:", e?.message || e);
+    }
+  }
+
+  if (!session.hasLiveFrame) {
+    session.hasLiveFrame = true;
+    try { session.callRuntime?.videoPlayer?.requestKeyframe?.(); } catch {}
   }
 }
 
@@ -269,42 +361,31 @@ async function startCall(session, chatId) {
   }
 
   const callManager = session.getCallManager();
-  try {
-    session.latestJpeg = await getBlankJpeg();
-  } catch (e) {
-    log("blank JPEG generation failed, using embedded fallback:", e?.message || e);
-    // Valid minimal JPEG fallback (ffmpeg scales it to 540x960 via scale/pad filter).
-    session.latestJpeg = Buffer.from("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////2wBDAf//////////////////////////////////////////////////////////////////////////////////////wAARCAABAAEDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAf/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIQAxAAAAF//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABBQJ//8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAgBAwEBPwF//8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAgBAgEBPwF//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQAGPwJ//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPyF//9oADAMBAAIAAwAAABAf/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAgBAwEBPxB//8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAgBAgEBPxB//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxB//9k=", "base64");
-  }
   session.remoteJpeg = Buffer.alloc(0);
   session.currentCallLocalEnd = false;
   session.callState = { status: "ringing", chatId: jid, error: "", reason: "offering", message: "Ringing on WhatsApp...", updatedAt: nowMs() };
 
   let call;
   try {
-    call = await callManager.place(jid, { video: true, fps: 12 });
+    call = await callManager.place(jid, { video: true, fps: 15 });
   } catch (e) {
     session.callState = { status: "error", chatId: jid, error: e?.message || String(e), reason: "place_error", updatedAt: nowMs() };
     throw e;
   }
   session.currentCall = call;
+  try { void Promise.resolve(call.setVideoOrientation(0)).catch(() => {}); } catch { /* optional */ }
 
-  // Video pump: latest JPEG frames wrapped as mpjpeg MIME stream -> FFmpeg decode
-  // -> libx264 Constrained Baseline H.264 player (supports on-demand IDR keyframes).
+  // Reference-tested H.264 pipeline: browser encodes avc1.42E01F Annex-B via
+  // WebCodecs VideoEncoder -> pushed here as raw H.264 units -> VideoPlayer ->
+  // WhatsApp engine pushVideo. No server FFmpeg encode and ~10-20x less uplink.
   session.framesReceived = 0;
+  session.framesIdrReceived = 0;
   session.hasLiveFrame = false;
   session.mediaError = "";
+  session.videoInputFull = false;
+  session.wantClientKeyframe = true;
 
-  const jpegReadable = new Readable({ read() {} });
-  if (session.latestJpeg && session.latestJpeg.length) jpegReadable.push(mpjpegWrap(session.latestJpeg));
-  const jpegTimer = setInterval(() => {
-    if (!session.latestJpeg || jpegReadable.destroyed) return;
-    if (jpegReadable.readableLength < 400 * 1024) {
-      jpegReadable.push(mpjpegWrap(session.latestJpeg));
-    }
-  }, 83); // ~12 fps matches resource fps so input never starves or bloats
-
-  // Audio: steady 16 kHz mono s16le silence (60ms = 960 samples = 1920 bytes).
+  const h264Input = new Readable({ read() {} });
   const audioReadable = new Readable({ read() {} });
   const silenceFrame = Buffer.alloc(1920);
   audioReadable.push(silenceFrame);
@@ -313,13 +394,11 @@ async function startCall(session, chatId) {
     if (audioReadable.readableLength < 1920 * 8) audioReadable.push(silenceFrame);
   }, 60);
 
-  const videoPlayer = createVideoPlayer({ behaviors: { noSubscriber: "play" } });
+  const videoPlayer = createVideoPlayer(); // default noSubscriber: 'pause' (reference default)
   const audioPlayer = createAudioPlayer({ behaviors: { noSubscriber: "play" } });
 
-  // Never leave VideoPlayer/AudioPlayer without error listeners: encoder errors would
-  // otherwise silently stop the player with no trace of why recipient sees no video.
   videoPlayer.on("error", (err) => {
-    session.mediaError = `Video encoder stopped: ${cleanLogText(err?.message || err, 160)}`;
+    session.mediaError = `Video player stopped: ${cleanLogText(err?.message || err, 160)}`;
     log("videoPlayer error:", session.mediaError);
   });
   audioPlayer.on("error", (err) => {
@@ -328,20 +407,19 @@ async function startCall(session, chatId) {
 
   try {
     call.subscribe(videoPlayer);
-    videoPlayer.play(createVideoResource(jpegReadable, {
+    videoPlayer.play(createVideoResource(h264Input, {
       width: 540,
       height: 960,
-      fps: 12,
-      inputType: VideoStreamType.Arbitrary,
-      inputArgs: ["-f", "mpjpeg", "-r", "12"],
+      fps: 15,
+      inputType: VideoStreamType.H264,
     }));
     call.subscribe(audioPlayer);
     audioPlayer.play(createAudioResource(audioReadable, { inputType: StreamType.Raw }));
   } catch (e) {
-    clearInterval(jpegTimer);
     clearInterval(audioTimer);
-    try { jpegReadable.destroy(); } catch {}
+    try { h264Input.destroy(); } catch {}
     try { audioReadable.destroy(); } catch {}
+    session.mediaError = `Media player subscribe failed: ${cleanLogText(e?.message || e, 140)}`;
     log("media player subscribe failed:", e?.message || e);
   }
 
@@ -379,22 +457,31 @@ async function startCall(session, chatId) {
   }
 
   session.callRuntime = {
-    timer: jpegTimer,
+    h264Input,
     audioTimer,
-    jpegReadable,
     audioReadable,
     videoPlayer,
     audioPlayer,
     remoteProc,
+    timer: null,
+    jpegReadable: null,
+    jpegFallback: false,
   };
 
+  call.on("keyframeNeeded", () => {
+    session.wantClientKeyframe = true;
+  });
+
   call.on("videoUpgradeRequest", () => {
-    try { void call.acceptVideo({ fps: 12 }).catch(() => {}); } catch { /* ignore */ }
+    try { void call.acceptVideo({ fps: 15 }).catch(() => {}); } catch { /* ignore */ }
   });
 
   call.on("stateChange", (_from, to) => {
     const st = to?.status;
+    // Ignore stale non-terminal events from a replaced call.
+    if (session.currentCall && session.currentCall !== call && st !== CallStatus.Ended) return;
     if (st === CallStatus.Active) {
+      session.wantClientKeyframe = true; // fresh IDR as soon as media goes active
       if (session.callState?.status !== "error") {
         session.callState = { status: "active", chatId: jid, error: "", reason: "active", message: "Live on WhatsApp", updatedAt: nowMs() };
       }
@@ -444,8 +531,12 @@ async function startCall(session, chatId) {
       session.callState = stateObj;
       session.lastCallEnd = { status, reason, by, code, message, mediaError: session.mediaError || "", at: stateObj.updatedAt };
       log(`call ended: status=${status} by=${by} code=${code} reason=${reason} message=${message}`);
-      if (session.currentCall === call) session.currentCall = null;
-      if (session.callRuntime?.videoPlayer === videoPlayer) clearCallPumps(session);
+      if (session.currentCall === call) {
+        session.currentCall = null;
+        clearCallPumps(session);
+      } else if (!session.currentCall) {
+        clearCallPumps(session);
+      }
     }
   });
 
@@ -855,6 +946,7 @@ const server = http.createServer(async (req, res) => {
         call: session.callState,
         mediaError: session.mediaError || "",
         framesReceived: session.framesReceived || 0,
+        keyframe: Boolean(session.wantClientKeyframe),
         diag: {
           hasCall: Boolean(active),
           status: active?.status || "",
@@ -862,7 +954,11 @@ const server = http.createServer(async (req, res) => {
           videoStates: active?.videoStates || null,
           videoDropped: Number(active?.videoFramesDropped || 0),
           videoPlayerState: session.callRuntime?.videoPlayer?.state?.status || "",
-          mediaStats: active ? String(active.mediaStats || "").slice(0, 220) : "",
+          videoInputBytes: session.callRuntime?.h264Input ? session.callRuntime.h264Input.readableLength : 0,
+          videoInputFull: Boolean(session.videoInputFull),
+          framesIdrReceived: Number(session.framesIdrReceived || 0),
+          jpegFallback: Boolean(session.callRuntime?.jpegFallback),
+          mediaStats: active ? String(active.mediaStats || "").slice(0, 400) : "",
           voipLogs: session.voipLogs.slice(-6),
         },
       });
@@ -871,16 +967,17 @@ const server = http.createServer(async (req, res) => {
     if (pathName === "/internal/call/frame" && req.method === "POST") {
       const raw = await readBody(req, 4 * 1024 * 1024);
       if (raw.length > 0) {
-        session.latestJpeg = raw;
-        session.framesReceived = (session.framesReceived || 0) + 1;
-        // Force an IDR as soon as real character frames arrive so the peer can
-        // decode immediately instead of waiting on the 2s GOP interval.
-        if (!session.hasLiveFrame) {
-          session.hasLiveFrame = true;
-          try { session.callRuntime?.videoPlayer?.requestKeyframe?.(); } catch {}
+        const ct = String(req.headers["content-type"] || "").toLowerCase();
+        if (ct.includes("image/jpeg")) {
+          feedLegacyJpegFrame(session, raw);
+          return json(res, 200, { ok: true, mode: "jpeg", keyframe: false });
         }
+        // Raw H.264 Annex-B access unit from WebCodecs VideoEncoder.
+        const r = pushH264ToCall(session, raw);
+        const needKf = !r.queued ? true : (r.idr ? (session.wantClientKeyframe = false, false) : Boolean(session.wantClientKeyframe));
+        return json(res, 200, { ok: true, mode: "h264", queued: r.queued, keyframe: needKf });
       }
-      return json(res, 200, { ok: true });
+      return json(res, 200, { ok: true, keyframe: Boolean(session.wantClientKeyframe) });
     }
 
     if (pathName === "/internal/remote-frame" && req.method === "GET") {
@@ -917,7 +1014,7 @@ if (process.env.WA_SIDECAR_NO_LISTEN !== "1") {
   });
 }
 
-export { startCall, endCall, makeSession, sessions, getSession };
+export { startCall, endCall, makeSession, sessions, getSession, server, pushH264ToCall };
 
 process.on("uncaughtException", (err) => {
   log("uncaughtException (kept alive):", err?.message || err);

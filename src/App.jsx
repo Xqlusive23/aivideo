@@ -602,6 +602,7 @@ export default function App() {
   const whatsappCallVideoRef = useRef(null);
   const whatsappRemoteImgRef = useRef(null);
   const whatsappRemoteUrlRef = useRef("");
+  const whatsappWantKeyRef = useRef(false);
   const [, setMessengerStatus] = useState(null);
   const [messengerConnected, setMessengerConnected] = useState(false);
   const [messengerCall, setMessengerCall] = useState(null);
@@ -4462,6 +4463,7 @@ export default function App() {
       try {
         const data = await telegramApi("/api/whatsapp/call/status", { token: accessToken });
         if (cancelled) return;
+        if (data?.keyframe) whatsappWantKeyRef.current = true;
         const st = data?.call?.status || "ringing";
         const reason = data?.call?.reason || "";
         const serverMsg = typeof data?.call?.message === "string" ? data.call.message : "";
@@ -4538,48 +4540,145 @@ export default function App() {
   useEffect(() => {
     if (!isWhatsappCallFeeding || !accessToken) return undefined;
     let cancelled = false;
-    let sending = false;
+    let inFlight = false;
+    let wantKeyframe = true;
+    let encoder = null;
+    let webcodecsReady = false;
+    let useJpegFallback = false;
+    let frames = 0;
+    const W = 540;
+    const H = 960;
     const canvas = document.createElement("canvas");
-    canvas.width = 540;
-    canvas.height = 960;
+    canvas.width = W;
+    canvas.height = H;
     const ctx = canvas.getContext("2d", { alpha: false });
-    const pushFrame = () => {
-      if (cancelled || sending || !ctx) return;
+
+    const drawSource = () => {
       const callVideo = whatsappCallVideoRef.current;
       const video = callVideo && callVideo.readyState >= 2 && callVideo.videoWidth > 0
         ? callVideo
         : (outputCaptureVideoRef.current || outputVideoRef.current);
-      if (!video || video.readyState < 2 || !video.videoWidth) return;
-      sending = true;
+      if (video && video.readyState >= 2 && video.videoWidth > 0) {
+        drawVideoFrame(ctx, video, W, H, "cover", { fast: true });
+      } else {
+        // Clean dark slate placeholder while character feed warms up (never raw webcam).
+        ctx.fillStyle = "#10141d";
+        ctx.fillRect(0, 0, W, H);
+      }
+    };
+
+    const postFrame = (body, contentType, isH264) => {
+      inFlight = true;
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 4000);
+      fetch(`${LEDGER_URL}/api/whatsapp/call/frame`, {
+        method: "POST",
+        headers: {
+          "Content-Type": contentType,
+          "X-Access-Token": normalizeAccessToken(accessToken),
+          "X-Client-Platform": "mobile",
+        },
+        body,
+        signal: controller.signal,
+      })
+        .then((r) => (isH264 && r.ok ? r.json().catch(() => ({})) : null))
+        .then((data) => {
+          if (!cancelled && isH264 && data?.keyframe) wantKeyframe = true;
+        })
+        .catch(() => { if (isH264) wantKeyframe = true; })
+        .finally(() => {
+          window.clearTimeout(timeoutId);
+          inFlight = false;
+        });
+    };
+
+    const makeEncoder = (cfg) => {
       try {
-        drawVideoFrame(ctx, video, canvas.width, canvas.height, "cover", { fast: true });
+        encoder = new VideoEncoder({
+          output: (chunk) => {
+            if (cancelled || useJpegFallback) return;
+            if (inFlight) {
+              // Drop an already-encoded chunk -> force fresh IDR next so P-chain never breaks.
+              wantKeyframe = true;
+              return;
+            }
+            const bytes = new Uint8Array(chunk.byteLength);
+            chunk.copyTo(bytes);
+            postFrame(bytes, "application/octet-stream", true);
+          },
+          error: () => {
+            try { encoder?.close?.(); } catch { /* ignore */ }
+            encoder = null;
+            useJpegFallback = true;
+          },
+        });
+        encoder.configure(cfg);
+        webcodecsReady = true;
       } catch {
-        sending = false;
+        useJpegFallback = true;
+      }
+    };
+
+    // Primary path: browser WebCodecs H.264 Constrained Baseline (author's phone-tested reference).
+    void (async () => {
+      try {
+        if (typeof VideoEncoder === "function" && typeof VideoFrame === "function") {
+          const cfg = {
+            codec: "avc1.42E01F",
+            avc: { format: "annexb" },
+            width: W,
+            height: H,
+            bitrate: 600_000,
+            framerate: 15,
+            latencyMode: "realtime",
+          };
+          const support = await VideoEncoder.isConfigSupported(cfg);
+          if (support?.supported && !cancelled) makeEncoder(cfg);
+          else useJpegFallback = true;
+        } else {
+          useJpegFallback = true;
+        }
+      } catch {
+        useJpegFallback = true;
+      }
+    })();
+
+    const tick = () => {
+      if (cancelled || inFlight || !ctx) return;
+      if (whatsappWantKeyRef.current) {
+        wantKeyframe = true;
+        whatsappWantKeyRef.current = false;
+      }
+
+      if (useJpegFallback) {
+        try { drawSource(); } catch { return; }
+        inFlight = true;
+        canvas.toBlob((blob) => {
+          if (cancelled || !blob || blob.size === 0) { inFlight = false; return; }
+          postFrame(blob, "image/jpeg", false);
+        }, "image/jpeg", 0.72);
         return;
       }
-      canvas.toBlob((blob) => {
-        if (cancelled || !blob || blob.size === 0) { sending = false; return; }
-        const controller = new AbortController();
-        const timeoutId = window.setTimeout(() => controller.abort(), 4000);
-        fetch(`${LEDGER_URL}/api/whatsapp/call/frame`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "image/jpeg",
-            "X-Access-Token": normalizeAccessToken(accessToken),
-            "X-Client-Platform": "mobile",
-          },
-          body: blob,
-          signal: controller.signal,
-        }).catch(() => {}).finally(() => {
-          window.clearTimeout(timeoutId);
-          sending = false;
-        });
-      }, "image/jpeg", 0.72);
+
+      if (!webcodecsReady || !encoder || encoder.encodeQueueSize > 2) return;
+      try {
+        drawSource();
+        const frame = new VideoFrame(canvas, { timestamp: Math.round(performance.now() * 1000) });
+        const keyFrame = wantKeyframe || frames % 15 === 0;
+        encoder.encode(frame, { keyFrame });
+        wantKeyframe = false;
+        frames += 1;
+        frame.close();
+      } catch {
+        useJpegFallback = true;
+      }
     };
-    const id = window.setInterval(pushFrame, 83);
+
+    const id = window.setInterval(tick, 66);
     return () => {
       cancelled = true;
       window.clearInterval(id);
+      if (encoder) { try { encoder.close(); } catch { /* ignore */ } }
     };
   }, [isWhatsappCallFeeding, accessToken]);
 

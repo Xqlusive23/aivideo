@@ -643,7 +643,7 @@ app.post("/api/webhooks/flutterwave", express.raw({ type: "application/json" }),
 app.use("/api/vidu", express.json({ limit: "30mb" }));
 
 app.use("/api/telegram/call/frame", express.raw({ type: "image/jpeg", limit: "4mb" }));
-app.use("/api/whatsapp/call/frame", express.raw({ type: "image/jpeg", limit: "4mb" }));
+app.use("/api/whatsapp/call/frame", express.raw({ type: ["image/jpeg", "application/octet-stream"], limit: "4mb" }));
 app.use("/api/messenger/call/frame", express.raw({ type: "image/jpeg", limit: "4mb" }));
 app.use("/api/telegram", express.json({ limit: "20mb" }));
 app.use("/api/whatsapp", express.json({ limit: "20mb" }));

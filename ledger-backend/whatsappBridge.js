@@ -250,8 +250,13 @@ export function registerWhatsAppRoutes(app, { requireToken }) {
           message: data.call.message || "",
           mediaError: data.mediaError || "",
           framesReceived: Number(data.framesReceived || 0),
+          framesIdrReceived: Number(data.diag?.framesIdrReceived || 0),
           videoPlayerState: data.diag?.videoPlayerState || "",
           videoStates: data.diag?.videoStates || null,
+          sendingVideo: Boolean(data.diag?.sendingVideo),
+          videoDropped: Number(data.diag?.videoDropped || 0),
+          jpegFallback: Boolean(data.diag?.jpegFallback),
+          mediaStats: data.diag?.mediaStats || "",
           updatedAt: Date.now(),
         };
       }
@@ -291,7 +296,7 @@ export function registerWhatsAppRoutes(app, { requireToken }) {
       const r = await fetch(`${SIDECAR_BASE}/internal/call/frame`, {
         method: "POST",
         headers: {
-          "Content-Type": "application/octet-stream",
+          "Content-Type": String(req.headers["content-type"] || "application/octet-stream"),
           "X-WA-Sidecar-Key": SIDECAR_KEY,
           "X-User-Token": String(req.token || ""),
         },
