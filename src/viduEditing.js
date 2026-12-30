@@ -228,15 +228,11 @@ export class ViduEditingController {
     if (this.ended) throw new Error("Vidu session was stopped.");
 
     const portraitCapture = this.videoWidth > 0 && this.videoHeight > 0;
-    // AliRTC reads maxSendFrameRate (not frameRate) and maps bitrate -> maxBitrate.
+    // For portrait mode we do NOT register a width/height profile with AliRTC
+    // (its profile path forces landscape encode dims). Only preselect the device
+    // here; after join we publish our own verified portrait track directly.
     const cameraConfig = portraitCapture
-      ? {
-          width: this.videoWidth,
-          height: this.videoHeight,
-          maxSendFrameRate: 24,
-          bitrate: 1600,
-          ...(this.deviceId ? { deviceId: this.deviceId } : { cameraDirection: 1 }),
-        }
+      ? (this.deviceId ? { deviceId: this.deviceId } : { cameraDirection: 1 })
       : this.deviceId
       ? { deviceId: this.deviceId }
       : null;
@@ -289,21 +285,8 @@ export class ViduEditingController {
     if (this.audioEnabled) {
       await engine.publishLocalAudioStream(true);
     }
-    if (portraitCapture && cameraConfig) {
-      try {
-        await engine.setCameraCapturerConfiguration(cameraConfig);
-      } catch {
-        /* keep publishing */
-      }
-      await this._enforcePortraitCamera(this.videoWidth, this.videoHeight);
-      clearTimeout(this.cameraConfigTimer);
-      this.cameraConfigTimer = setTimeout(() => {
-        if (!this.ended && this.engine === engine) {
-          Promise.resolve(engine.setCameraCapturerConfiguration(cameraConfig).catch(() => {}))
-            .then(() => this._enforcePortraitCamera(this.videoWidth, this.videoHeight))
-            .catch(() => {});
-        }
-      }, 1000);
+    if (portraitCapture) {
+      await this._publishPortraitCamera(this.videoWidth, this.videoHeight);
     }
     this.mediaReady = true;
     this.onEvent({
@@ -393,41 +376,92 @@ export class ViduEditingController {
     });
   }
 
-  async _enforcePortraitCamera(targetWidth, targetHeight) {
+  async _publishPortraitCamera(targetWidth, targetHeight) {
     const engine = this.engine;
-    if (!engine || this.ended || !engine.getVideoTrack) return;
-    try {
-      const rawTrack = await engine.getVideoTrack({ streamType: 0 });
-      const track = rawTrack?.applyConstraints
-        ? rawTrack
-        : (rawTrack?.originVideoTrack || rawTrack?.track || null);
-      if (!track?.applyConstraints) return;
-      // ideal constraints never throw OverconstrainedError (exact numbers in
-      // setCameraCapturerConfiguration do fail silently and leave 640x480 landscape).
-      await track
-        .applyConstraints({
-          width: { ideal: targetWidth },
-          height: { ideal: targetHeight },
-          frameRate: { ideal: 24, max: 24 },
-        })
-        .catch(() => {});
-      const settings = track.getSettings?.() || {};
-      if (settings.width && settings.height && settings.width < settings.height) {
-        console.info("[vidu] camera portrait size:", settings.width, settings.height);
-        return;
-      }
-      // Fallback: explicit portrait sizes if browser ignored ideals.
-      for (const [w, h] of [[540, 960], [720, 1280], [480, 854], [360, 640]]) {
-        await track.applyConstraints({ width: { exact: w }, height: { exact: h } }).catch(() => {});
-        const s = track.getSettings?.() || {};
-        if (s.width && s.height && s.width < s.height) {
-          console.info("[vidu] camera portrait size (exact fallback):", s.width, s.height);
-          return;
+    if (!engine || this.ended) return;
+
+    // Release AliRTC's own camera capture first so Android/iOS never sees two
+    // simultaneous getUserMedia opens of the same physical camera.
+    try { await engine.enableLocalVideo?.(false); } catch { /* ignore */ }
+    try { await engine.publishLocalVideoStream(false); } catch { /* ignore */ }
+
+    const deviceId = this.deviceId || undefined;
+    const baseVideo = {
+      width: { ideal: targetWidth },
+      height: { ideal: targetHeight },
+      aspectRatio: { ideal: 9 / 16 },
+      frameRate: { ideal: 24, max: 24 },
+    };
+    const devicePart = () => (deviceId ? { deviceId: { exact: deviceId } } : { facingMode: "user" });
+    const attempts = [
+      { ...baseVideo, ...devicePart() },
+      { width: { exact: targetWidth }, height: { exact: targetHeight }, ...devicePart() },
+      { width: { exact: 540 }, height: { exact: 960 }, ...devicePart() },
+      { width: { exact: 720 }, height: { exact: 1280 }, ...devicePart() },
+      { width: { exact: 480 }, height: { exact: 854 }, ...devicePart() },
+      { width: { ideal: targetWidth }, height: { ideal: targetHeight }, ...devicePart() },
+    ];
+
+    let chosenTrack = null;
+    for (const video of attempts) {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ video, audio: false });
+        const track = stream.getVideoTracks()[0];
+        if (!track) {
+          stream.getTracks().forEach((t) => t.stop());
+          continue;
         }
+        const settings = track.getSettings?.() || {};
+        if (settings.width && settings.height && settings.width < settings.height) {
+          chosenTrack = track; // verified portrait track — extra video tracks in stream unused
+          break;
+        }
+        stream.getTracks().forEach((t) => t.stop());
+      } catch {
+        // Try next portrait constraint set (fallback without deviceId next).
       }
-    } catch {
-      /* keep publishing */
     }
+
+    // If exact deviceId failed on portrait candidates, try default camera with ideals.
+    if (!chosenTrack) {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { ...baseVideo, facingMode: "user" },
+          audio: false,
+        });
+        const track = stream.getVideoTracks()[0];
+        const settings = track?.getSettings?.() || {};
+        if (track && (!settings.width || !settings.height || settings.width < settings.height)) {
+          chosenTrack = track;
+        } else {
+          stream.getTracks().forEach((t) => t.stop());
+        }
+      } catch { /* ignore */ }
+    }
+
+    if (!chosenTrack || this.ended) {
+      try { chosenTrack?.stop(); } catch { /* ignore */ }
+      // Restore AliRTC camera if our custom capture failed so video is never dead.
+      try { await engine.enableLocalVideo?.(true); await engine.publishLocalVideoStream(true); } catch { /* ignore */ }
+      return;
+    }
+
+    const oldCustom = this.customInputTrack;
+    this.customInputTrack = chosenTrack;
+    if (oldCustom && oldCustom !== chosenTrack) {
+      try { oldCustom.stop(); } catch { /* ignore */ }
+    }
+
+    // Publish our verified portrait MediaStreamTrack directly via AliRTC's custom
+    // track switch path (bypasses AliRTC's landscape profile encode map).
+    await engine.switchCamera(deviceId || undefined, chosenTrack);
+    if (this.ended) {
+      try { chosenTrack.stop(); } catch { /* ignore */ }
+      return;
+    }
+    await engine.publishLocalVideoStream(true);
+    const s = chosenTrack.getSettings?.() || {};
+    console.info("[vidu] published portrait custom track:", s.width, s.height);
   }
 
   switchPrompt({ imageUrl, editingType } = {}) {
@@ -471,13 +505,18 @@ export class ViduEditingController {
     this.cameraConfigTimer = null;
     const engine = this.engine;
     this.engine = null;
-    if (!engine) return;
-    for (const method of ["stopPreview", "leaveChannel", "destroy"]) {
-      try {
-        await engine[method]?.();
-      } catch {
-        /* ignore */
+    if (engine) {
+      for (const method of ["stopPreview", "leaveChannel", "destroy"]) {
+        try {
+          await engine[method]?.();
+        } catch {
+          /* ignore */
+        }
       }
+    }
+    if (this.customInputTrack) {
+      try { this.customInputTrack.stop(); } catch { /* ignore */ }
+      this.customInputTrack = null;
     }
   }
 }
