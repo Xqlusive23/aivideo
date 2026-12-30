@@ -1,16 +1,51 @@
-import { spawn } from "node:child_process";
+import { spawn, execFile } from "node:child_process";
+import { promisify } from "node:util";
+import crypto from "node:crypto";
+import zlib from "node:zlib";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+const runFile = promisify(execFile);
 const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const IS_WIN = process.platform === "win32";
 const SIDECAR_PORT = Number(process.env.TELEGRAM_SIDECAR_PORT || 3003);
 const SIDECAR_BASE = (process.env.TELEGRAM_SIDECAR_URL || `http://127.0.0.1:${SIDECAR_PORT}`).replace(/\/$/, "");
-const SIDECAR_KEY = process.env.TELEGRAM_SIDECAR_KEY || "";
+// Sidecar auth must never be empty (empty key makes the sidecar reject everything).
+// Generate a random per-process key when TELEGRAM_SIDECAR_KEY is not configured (e.g. Railway).
+const SIDECAR_KEY = process.env.TELEGRAM_SIDECAR_KEY || crypto.randomBytes(24).toString("hex");
+
+// Runtime dir persists on Railway's volume when one is attached, otherwise lives beside the backend.
+const RUNTIME_BASE_DIR = process.env.TG_RUNTIME_DIR
+  || (process.env.RAILWAY_VOLUME_MOUNT_PATH
+    ? path.join(process.env.RAILWAY_VOLUME_MOUNT_PATH, "tg-runtime")
+    : ROOT_DIR);
+const VENV_DIR = IS_WIN ? path.join(ROOT_DIR, ".venv-telegram") : path.join(RUNTIME_BASE_DIR, ".venv-telegram");
+const STANDALONE_PY_DIR = path.join(RUNTIME_BASE_DIR, "python312");
+const DEPS_MARKER = path.join(VENV_DIR, ".telegram-deps-ok");
+
+const PY_RELEASE = "20261215";
+const PY_VERSION = "3.12.16";
+const PYTHON_PACKAGES = [
+  "telethon==1.46.0",
+  "py-tgcalls==3.0.1",
+  "ntgcalls==3.0.7",
+  "aiohttp==3.14.5",
+  "pillow==13.0.0",
+];
+const FFMPEG_RELEASE = "b6.1.1";
 
 let spawnPromise = null;
+let runtimePromise = null;
 let sidecarChild = null;
 let lastHealthOkAt = 0;
+
+export function getTelegramBridgeState() {
+  if (process.env.TELEGRAM_SIDECAR_URL) return "external";
+  if (lastHealthOkAt && Date.now() - lastHealthOkAt < 15000) return "ready";
+  if (spawnPromise || runtimePromise) return "installing";
+  return "stopped";
+}
 
 async function healthOk() {
   try {
@@ -19,6 +54,121 @@ async function healthOk() {
   } catch {
     return false;
   }
+}
+
+async function downloadToBuffer(url, timeoutMs = 180000) {
+  const res = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(timeoutMs) });
+  if (!res.ok) throw new Error(`Download failed (HTTP ${res.status}) from ${url}`);
+  return Buffer.from(await res.arrayBuffer());
+}
+
+function archSlug() {
+  return process.arch === "arm64" ? "arm64" : "x64";
+}
+
+async function verifyPythonImports(pythonBin) {
+  try {
+    await runFile(
+      pythonBin,
+      ["-c", "import aiohttp, PIL, telethon, ntgcalls, pytgcalls"],
+      { timeout: 30000, env: { ...process.env } }
+    );
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function ensureFfmpegBinary() {
+  if (process.env.FFMPEG_BIN && fs.existsSync(process.env.FFMPEG_BIN)) {
+    return process.env.FFMPEG_BIN;
+  }
+  const localBinDir = path.join(ROOT_DIR, "tools", "ffmpeg-bin");
+  const localFfmpeg = path.join(localBinDir, IS_WIN ? "ffmpeg.exe" : "ffmpeg");
+  if (fs.existsSync(localFfmpeg)) return localFfmpeg;
+
+  // Prefer an ffmpeg already on PATH (e.g. locally installed).
+  try {
+    await runFile(IS_WIN ? "where" : "which", ["ffmpeg"], { timeout: 8000 });
+    return "ffmpeg";
+  } catch { /* not on PATH — fetch static binary */ }
+
+  const targetDir = path.join(RUNTIME_BASE_DIR, "bin");
+  const targetPath = path.join(targetDir, IS_WIN ? "ffmpeg.exe" : "ffmpeg");
+  if (!fs.existsSync(targetPath)) {
+    fs.mkdirSync(targetDir, { recursive: true });
+    const slug = `${IS_WIN ? "win32" : "linux"}-${archSlug()}`;
+    const url = `https://github.com/eugeneware/ffmpeg-static/releases/download/${FFMPEG_RELEASE}/ffmpeg-${slug}.gz`;
+    console.log("[telegram] Downloading static ffmpeg binary...");
+    const gz = await downloadToBuffer(url, 180000);
+    const raw = zlib.gunzipSync(gz);
+    const tmp = `${targetPath}.tmp`;
+    fs.writeFileSync(tmp, raw);
+    if (!IS_WIN) fs.chmodSync(tmp, 0o755);
+    fs.renameSync(tmp, targetPath);
+  }
+  if (!IS_WIN) {
+    try { fs.chmodSync(targetPath, 0o755); } catch {}
+  }
+  return targetPath;
+}
+
+async function ensureLinuxTelegramRuntime() {
+  const venvPython = path.join(VENV_DIR, "bin", "python");
+  if (fs.existsSync(venvPython) && fs.existsSync(DEPS_MARKER) && (await verifyPythonImports(venvPython))) {
+    return venvPython;
+  }
+  if (runtimePromise) return runtimePromise;
+
+  runtimePromise = (async () => {
+    fs.mkdirSync(RUNTIME_BASE_DIR, { recursive: true });
+    const standalonePython = path.join(STANDALONE_PY_DIR, "bin", "python3");
+    if (!fs.existsSync(standalonePython)) {
+      const pyArch = archSlug() === "arm64" ? "aarch64" : "x86_64";
+      const archiveName = `cpython-${PY_VERSION}+${PY_RELEASE}-${pyArch}-unknown-linux-gnu-install_only_stripped.tar.gz`;
+      const url = `https://github.com/astral-sh/python-build-standalone/releases/download/${PY_RELEASE}/${archiveName}`;
+      console.log(`[telegram] Downloading Python ${PY_VERSION} runtime...`);
+      const tarball = path.join(RUNTIME_BASE_DIR, "python312.tar.gz");
+      const data = await downloadToBuffer(url, 240000);
+      fs.writeFileSync(tarball, data);
+      fs.mkdirSync(STANDALONE_PY_DIR, { recursive: true });
+      try {
+        await runFile("tar", ["-xzf", tarball, "-C", STANDALONE_PY_DIR, "--strip-components=1"], { timeout: 120000 });
+      } finally {
+        try { fs.unlinkSync(tarball); } catch {}
+      }
+    }
+    if (!fs.existsSync(standalonePython)) {
+      throw new Error("Python 3.12 runtime did not unpack correctly on the server.");
+    }
+
+    if (!fs.existsSync(venvPython)) {
+      console.log("[telegram] Creating Telegram Python virtual environment...");
+      await runFile(standalonePython, ["-m", "venv", VENV_DIR], { timeout: 120000 });
+    }
+
+    if (!fs.existsSync(DEPS_MARKER) || !(await verifyPythonImports(venvPython))) {
+      console.log("[telegram] Installing Telegram Python packages (first boot only, ~1-2 min)...");
+      const pipRes = await runFile(
+        venvPython,
+        ["-m", "pip", "install", "--no-cache-dir", "--disable-pip-version-check", ...PYTHON_PACKAGES],
+        { timeout: 480000, maxBuffer: 16 * 1024 * 1024 }
+      );
+      if (pipRes.stderr) {
+        console.log(`[telegram] pip finished: ${String(pipRes.stderr).slice(-600)}`);
+      }
+      if (!(await verifyPythonImports(venvPython))) {
+        throw new Error("Telegram Python packages installed but failed to import.");
+      }
+      fs.writeFileSync(DEPS_MARKER, new Date().toISOString());
+    }
+    console.log("[telegram] Python Telegram runtime is ready.");
+    return venvPython;
+  })().finally(() => {
+    runtimePromise = null;
+  });
+
+  return runtimePromise;
 }
 
 async function ensureSidecar() {
@@ -35,32 +185,57 @@ async function ensureSidecar() {
   if (spawnPromise) return spawnPromise;
 
   spawnPromise = (async () => {
-    const isWin = process.platform === "win32";
-    const pythonBin = path.join(ROOT_DIR, ".venv-telegram", isWin ? "Scripts" : "bin", isWin ? "python.exe" : "python");
-    if (!fs.existsSync(pythonBin)) {
-      throw new Error("Telegram call runtime (.venv-telegram) is not installed.");
+    let pythonBin;
+    let ffmpegBinPath = "ffmpeg";
+    const localFfmpegDir = path.join(ROOT_DIR, "tools", "ffmpeg-bin");
+    if (IS_WIN) {
+      pythonBin = path.join(VENV_DIR, "Scripts", "python.exe");
+      if (!fs.existsSync(pythonBin)) {
+        throw new Error("Telegram call runtime (.venv-telegram) is not installed locally.");
+      }
+      const localFfmpegExe = path.join(localFfmpegDir, "ffmpeg.exe");
+      if (fs.existsSync(localFfmpegExe)) ffmpegBinPath = localFfmpegExe;
+    } else {
+      pythonBin = await ensureLinuxTelegramRuntime();
+      ffmpegBinPath = await ensureFfmpegBinary();
     }
-    const ffmpegBin = path.join(ROOT_DIR, "tools", "ffmpeg-bin");
-    const pathEnv = fs.existsSync(ffmpegBin)
-      ? `${ffmpegBin}${path.delimiter}${process.env.PATH || ""}`
-      : (process.env.PATH || "");
+
+    const ffmpegDir = path.dirname(ffmpegBinPath);
+    const pathParts = [localFfmpegDir, ffmpegDir, process.env.PATH || ""].filter(Boolean);
+    const pathEnv = pathParts.join(path.delimiter);
+
     const logPath = path.join(ROOT_DIR, "tg-sidecar.log");
     const logStream = fs.createWriteStream(logPath, { flags: "a" });
+    const tailLines = [];
+    const recordOutput = (chunk) => {
+      for (const line of String(chunk).split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        tailLines.push(line.slice(0, 300));
+        if (tailLines.length > 40) tailLines.shift();
+      }
+    };
 
     sidecarChild = spawn(pythonBin, ["tg_sidecar.py"], {
       cwd: ROOT_DIR,
       env: {
         ...process.env,
+        TELEGRAM_SIDECAR_KEY: SIDECAR_KEY,
         TELEGRAM_SIDECAR_PORT: String(SIDECAR_PORT),
         TELEGRAM_SIDECAR_PARENT_PID: String(process.pid),
+        // Share the exact same SQLite DB (and volume) as server.js so sessions persist.
+        TG_SIDECAR_DB: path.resolve(process.cwd(), process.env.DB_PATH || "ledger.db"),
+        FFMPEG_BIN: ffmpegBinPath,
         PATH: pathEnv,
       },
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
     });
+    sidecarChild.stdout?.on("data", recordOutput);
+    sidecarChild.stderr?.on("data", recordOutput);
     sidecarChild.stdout?.pipe(logStream);
     sidecarChild.stderr?.pipe(logStream);
-    sidecarChild.on("exit", () => {
+    sidecarChild.on("exit", (code) => {
+      console.warn(`[telegram] Sidecar process exited (code ${code}).`);
       sidecarChild = null;
       lastHealthOkAt = 0;
     });
@@ -68,14 +243,17 @@ async function ensureSidecar() {
       try { sidecarChild?.kill(); } catch {}
     });
 
-    for (let i = 0; i < 60; i++) {
+    for (let i = 0; i < 120; i++) {
       await new Promise((r) => setTimeout(r, 500));
       if (await healthOk()) {
         lastHealthOkAt = Date.now();
         return;
       }
     }
-    throw new Error("Telegram service did not start within 30 seconds. Check ledger-backend/tg-sidecar.log.");
+    const detail = tailLines.slice(-8).join(" | ");
+    throw new Error(
+      `Telegram service did not start within 60 seconds.${detail ? ` Last output: ${detail}` : " Check ledger-backend/tg-sidecar.log."}`
+    );
   })().finally(() => {
     spawnPromise = null;
   });

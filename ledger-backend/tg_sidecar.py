@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import socket
 import sqlite3
 import struct
@@ -49,7 +50,8 @@ API_ID = int(os.environ.get("TELEGRAM_API_ID") or 0)
 API_HASH = (os.environ.get("TELEGRAM_API_HASH") or "").strip()
 SIDECAR_KEY = os.environ.get("TELEGRAM_SIDECAR_KEY") or ""
 PORT = int(os.environ.get("TELEGRAM_SIDECAR_PORT") or 3003)
-DB_PATH = Path(os.environ.get("TG_SIDECAR_DB") or (BASE_DIR / "ledger.db"))
+DB_PATH = Path(os.environ.get("TG_SIDECAR_DB") or os.environ.get("DB_PATH") or (BASE_DIR / "ledger.db"))
+FFMPEG = os.environ.get("FFMPEG_BIN") or shutil.which("ffmpeg") or "ffmpeg"
 MEDIA_DIR = BASE_DIR / "tg_call_media"
 MEDIA_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -212,7 +214,7 @@ async def get_blank_jpeg():
     if _BLANK_JPEG_CACHE:
         return _BLANK_JPEG_CACHE
     proc = await asyncio.create_subprocess_exec(
-        "ffmpeg", "-v", "quiet", "-f", "lavfi", "-i", "color=c=black:s=540x960",
+        FFMPEG, "-v", "quiet", "-f", "lavfi", "-i", "color=c=black:s=540x960",
         "-frames:v", "1", "-q:v", "4", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
@@ -355,7 +357,7 @@ class UserSession:
     async def convert_seed_jpeg(self, raw):
         try:
             proc = await asyncio.create_subprocess_exec(
-                "ffmpeg", "-v", "quiet", "-f", "image2pipe", "-i", "pipe:0",
+                FFMPEG, "-v", "quiet", "-f", "image2pipe", "-i", "pipe:0",
                 "-vf", "scale=540:960:force_original_aspect_ratio=decrease,pad=540:960:(ow-iw)/2:(oh-ih)/2",
                 "-frames:v", "1", "-q:v", "4", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1",
                 stdin=asyncio.subprocess.PIPE,
@@ -481,14 +483,14 @@ class UserSession:
         vp = VideoParameters(540, 960, 15)
         ap = AudioParameters(48000, 1)
         video_cmd = list_to_cmd([
-            "ffmpeg", "-v", "quiet", "-fflags", "nobuffer",
+            FFMPEG, "-v", "quiet", "-fflags", "nobuffer",
             "-f", "image2pipe", "-vcodec", "mjpeg", "-framerate", "15",
             "-i", f"tcp://127.0.0.1:{self.frame_port}",
             "-f", "rawvideo", "-pix_fmt", "yuv420p", "-r", "15",
             "pipe:1",
         ])
         audio_cmd = list_to_cmd([
-            "ffmpeg", "-v", "quiet", "-re", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
+            FFMPEG, "-v", "quiet", "-re", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
             "-f", "s16le", "-ac", "1", "-ar", "48000", "pipe:1",
         ])
         stream = Stream(

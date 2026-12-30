@@ -75,6 +75,9 @@ ledger-backend/.venv-telegram/
 ledger-backend/tools/
 ledger-backend/tg_call_media/
 
+ledger-backend/python312/
+ledger-backend/bin/
+
 # Python bytecode caches
 __pycache__/
 *.pyc

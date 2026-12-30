@@ -3946,7 +3946,7 @@ export default function App() {
       setTelegramConnected(Boolean(data?.connected));
       if (data?.connected) await loadTelegramContacts(token);
     } catch (e) {
-      setTelegramStatus({ configured: false, connected: false, account: null, error: e.message });
+      setTelegramStatus({ configured: false, connected: false, account: null, error: e.message, unreachable: true });
       setTelegramConnected(false);
     }
   }, [accessToken, loadTelegramContacts]);
@@ -5470,7 +5470,14 @@ export default function App() {
                       </button>
                     </div>
                     {telegramStatus && telegramStatus.configured === false && (
-                      <div className="itc-call-share-error">Telegram is not configured on the server yet (missing TELEGRAM_API_ID / TELEGRAM_API_HASH).</div>
+                      <div className="itc-call-share-error">
+                        <div>{telegramStatus.error || "Telegram is not configured on the server yet (missing TELEGRAM_API_ID / TELEGRAM_API_HASH)."}</div>
+                        {telegramStatus.unreachable && (
+                          <button type="button" className="itc-tg-link-btn" style={{ marginTop: 8 }} onClick={() => void loadTelegramStatus()}>
+                            Retry connection
+                          </button>
+                        )}
+                      </div>
                     )}
                     <div className="itc-connect-field">
                       <label htmlFor="tg-phone">Phone number</label>
