@@ -53,7 +53,7 @@ function WsIcon({ name, size = 18 }) {
 }
 
 export function CallAppsDirectory({
-  apps,
+  apps = [],
   telegramConnected,
   whatsappConnected = false,
   signalConnected = false,
@@ -62,16 +62,23 @@ export function CallAppsDirectory({
   selectedFile,
   onSelectApp,
 }) {
-  const nativePkgs = new Set(["org.telegram.messenger", "com.whatsapp", "org.thoughtcrime.securesms", "com.facebook.orca"]);
+  const isLinked = (app) => {
+    switch (app.packageName) {
+      case "org.telegram.messenger": return Boolean(telegramConnected);
+      case "com.whatsapp": return Boolean(whatsappConnected);
+      case "org.thoughtcrime.securesms": return Boolean(signalConnected);
+      case "com.facebook.orca": return Boolean(messengerConnected);
+      default: return false;
+    }
+  };
+
   return (
     <div className="itc-cdir-page">
       <div className="itc-cdir-head">
         <div>
           <span className="itc-workspace-eyebrow">Workspace</span>
           <h2>Calling apps</h2>
-          <p className="itc-cdir-sub">
-            Connect an account to message and call inside InspireTech, or open an external app directly on your contact.
-          </p>
+          <p className="itc-cdir-sub">Choose an app to connect, message or start a call.</p>
         </div>
         <span className={`itc-cdir-live-pill${isRunning ? " is-live" : ""}`}>
           <span className="itc-cdir-dot" aria-hidden="true" />
@@ -79,108 +86,21 @@ export function CallAppsDirectory({
         </span>
       </div>
 
-      <div className="itc-cdir-section-label">Native account integration</div>
-      {apps.filter((a) => a.packageName === "org.telegram.messenger").map((app) => {
-        const meta = getCallWorkspaceMeta(app);
-        return (
+      <div className="itc-cdir-icon-grid">
+        {apps.map((app) => (
           <button
             key={app.packageName}
             type="button"
-            className="itc-cdir-featured"
-            style={{ "--cw-brand": meta.brand, "--cw-soft": meta.brandSoft }}
+            className="itc-cdir-icon-tile"
             onClick={() => onSelectApp(app)}
+            aria-label={`Open ${app.label}`}
+            title={app.label}
           >
-            <div className="itc-cdir-featured-top">
-              <CallAppIcon app={app} size="md" preferBundled />
-              <div className="itc-cdir-featured-info">
-                <div className="itc-cdir-featured-name-row">
-                  <strong>{app.label}</strong>
-                  <span className="itc-cdir-tag is-native">Native workspace</span>
-                </div>
-                <span className={`itc-cdir-status${telegramConnected ? " is-connected" : ""}`}>
-                  <span className="itc-cdir-dot" />
-                  {telegramConnected ? "Account connected · Chats & calls ready" : "Not connected · Sign in with phone"}
-                </span>
-              </div>
-              <span className="itc-cdir-arrow" aria-hidden="true"><WsIcon name="chevron" size={18} /></span>
-            </div>
-            <p className="itc-cdir-featured-desc">{meta.hubTagline}</p>
-            <div className="itc-cdir-featured-foot">
-              <span><WsIcon name="message" size={14} /> Real chats</span>
-              <span><WsIcon name="video" size={14} /> Native P2P calls</span>
-              <span><WsIcon name="check" size={14} /> No links</span>
-            </div>
+            {isLinked(app) && <span className="itc-cdir-linked-dot" aria-hidden="true" title="Connected" />}
+            <CallAppIcon app={app} size="sm" preferBundled />
+            <span className="itc-cdir-icon-label">{app.label}</span>
           </button>
-        );
-      })}
-
-      <div className="itc-cdir-section-label">More native accounts</div>
-      <div className="itc-cdir-grid">
-        {apps.filter((a) => a.packageName === "com.whatsapp" || a.packageName === "org.thoughtcrime.securesms" || a.packageName === "com.facebook.orca").map((app) => {
-          const meta = getCallWorkspaceMeta(app);
-          const isWa = app.packageName === "com.whatsapp";
-          const isSignal = app.packageName === "org.thoughtcrime.securesms";
-          const connected = isWa ? whatsappConnected : (isSignal ? signalConnected : messengerConnected);
-          const connectedLabel = isWa
-            ? "Linked · chats & calls ready"
-            : isSignal
-            ? "Linked · E2EE chats ready"
-            : "Signed in · chats & video calls ready";
-          return (
-            <button
-              key={app.packageName}
-              type="button"
-              className="itc-cdir-card"
-              style={{ "--cw-brand": meta.brand, "--cw-soft": meta.brandSoft }}
-              onClick={() => onSelectApp(app)}
-            >
-              <div className="itc-cdir-card-top">
-                <CallAppIcon app={app} size="sm" preferBundled />
-                <span className="itc-cdir-card-chevron" aria-hidden="true"><WsIcon name="chevron" size={15} /></span>
-              </div>
-              <strong className="itc-cdir-card-name">{app.label}</strong>
-              <span className={`itc-cdir-status${connected ? " is-connected" : ""}`}>
-                <span className="itc-cdir-dot" />
-                {connected ? connectedLabel : meta.capabilityLabel}
-              </span>
-              <p className="itc-cdir-card-desc">{meta.hubTagline}</p>
-            </button>
-          );
-        })}
-      </div>
-
-      <div className="itc-cdir-section-label">Other calling apps & SDKs</div>
-      <div className="itc-cdir-grid">
-        {apps.filter((a) => !nativePkgs.has(a.packageName)).map((app) => {
-          const meta = getCallWorkspaceMeta(app);
-          return (
-            <button
-              key={app.packageName}
-              type="button"
-              className="itc-cdir-card"
-              style={{ "--cw-brand": meta.brand, "--cw-soft": meta.brandSoft }}
-              onClick={() => onSelectApp(app)}
-            >
-              <div className="itc-cdir-card-top">
-                <CallAppIcon app={app} size="sm" preferBundled />
-                <span className="itc-cdir-card-chevron" aria-hidden="true"><WsIcon name="chevron" size={15} /></span>
-              </div>
-              <strong className="itc-cdir-card-name">{app.label}</strong>
-              <span className="itc-cdir-tag">{meta.capabilityLabel}</span>
-              <p className="itc-cdir-card-desc">{meta.hubTagline}</p>
-            </button>
-          );
-        })}
-      </div>
-
-      <div className="itc-cdir-note">
-        <span className="itc-cdir-note-icon"><WsIcon name="shield" size={18} /></span>
-        <div>
-          <strong>Why some apps connect differently</strong>
-          <p>
-            Telegram and WhatsApp run native chats and video calls directly inside InspireTech. Messenger runs Meta's official web client for real chats and native video calls. Signal links as an official Linked Device for E2EE chats. Zoom uses the official Zoom SDK. Zangi and Viber launch their official mobile apps directly without links, or share private room invites.
-          </p>
-        </div>
+        ))}
       </div>
     </div>
   );
