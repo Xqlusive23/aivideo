@@ -584,6 +584,9 @@ export default function App() {
   const telegramCallVideoRef = useRef(null);
   const suppressMobileTheaterRef = useRef(false);
   const lastTransformFailRef = useRef("");
+  const [referenceHoldVisible, setReferenceHoldVisible] = useState(false);
+  const referenceRevealTimerRef = useRef(null);
+  const elapsedSecondsRef = useRef(0);
   const [status, setStatus] = useState("SYSTEM STANDBY");
   const [selectedFile, setSelectedFile] = useState(null);
   const [imagePreview, setImagePreview] = useState(null);
@@ -1549,6 +1552,12 @@ export default function App() {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isRunning]);
+
+  useEffect(() => {
+    if (!mobileOutputFocus && isRunningRef.current) {
+      setElapsedSeconds(elapsedSecondsRef.current || 0);
+    }
+  }, [mobileOutputFocus]);
 
   // Mobile: auto edge-to-edge output when live (no manual full-screen tap).
   useEffect(() => {
@@ -2529,6 +2538,7 @@ export default function App() {
 
   const startMetricsDemux = () => {
     if (fpsIntervalRef.current) clearInterval(fpsIntervalRef.current);
+    if (isMobileWebStudio) return;
     outputMetricsRef.current = { frameTimes: [] };
     fpsIntervalRef.current = setInterval(() => {
       const video = outputVideoRef.current;
@@ -2550,7 +2560,7 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (!isRunning) {
+    if (!isRunning || isMobileWebStudio) {
       outputMetricsRef.current.frameTimes = [];
       return undefined;
     }
@@ -2576,7 +2586,7 @@ export default function App() {
         }
       }
     };
-  }, [isRunning]);
+  }, [isRunning, isMobileWebStudio]);
 
   // --- Voice changer pipeline --------------------------------------------
   // Records the mic in short, complete clips (a fresh MediaRecorder each
@@ -3147,29 +3157,51 @@ export default function App() {
   // the heartbeat's `depleted` flag) or the user hitting Stop themselves.
   const startClockTimer = () => {
     clearClockTimer();
+    elapsedSecondsRef.current = 0;
     setElapsedSeconds(0);
     clockTimerRef.current = setInterval(() => {
-      setElapsedSeconds((prev) => {
-        const next = prev + 1;
-        const cap = Number(trialSessionCapRef.current) || 0;
-        if (cap > 0 && next >= cap) {
-          queueMicrotask(() => {
-            if (!isRunningRef.current) return;
-            stopTransformationRef.current();
-            setStatus("TRIAL ENDED — MESSAGE WHATSAPP TO PURCHASE");
-            setShowAddCredits(true);
-          });
-        }
-        return next;
-      });
+      const next = (elapsedSecondsRef.current || 0) + 1;
+      elapsedSecondsRef.current = next;
+      const cap = Number(trialSessionCapRef.current) || 0;
+      if (cap > 0 && next >= cap) {
+        queueMicrotask(() => {
+          if (!isRunningRef.current) return;
+          stopTransformationRef.current();
+          setStatus("TRIAL ENDED — MESSAGE WHATSAPP TO PURCHASE");
+          setShowAddCredits(true);
+        });
+      }
+      // Avoid re-rendering the whole App every second while the timer badge is
+      // hidden in full-screen theater (trial cap above still runs every second).
+      if (!mobileOutputFocusRef.current) setElapsedSeconds(next);
     }, 1000);
   };
-
   const clearClockTimer = () => {
     if (clockTimerRef.current) {
       clearInterval(clockTimerRef.current);
       clockTimerRef.current = null;
     }
+  };
+
+  const clearReferenceRevealTimer = () => {
+    if (referenceRevealTimerRef.current) {
+      window.clearTimeout(referenceRevealTimerRef.current);
+      referenceRevealTimerRef.current = null;
+    }
+  };
+
+  const scheduleReferenceReveal = (delayMs) => {
+    clearReferenceRevealTimer();
+    referenceRevealTimerRef.current = window.setTimeout(() => {
+      referenceRevealTimerRef.current = null;
+      if (!isRunningRef.current) return;
+      // Reveal transformed <video> (hiding raw webcam warm-up pass-through) and
+      // only start billing once real rendered frames are presented.
+      setReferenceHoldVisible(false);
+      if (!billingSessionIdRef.current && !billingStartInFlightRef.current) {
+        firstFrameBillingCancelRef.current = armFirstFrameBilling();
+      }
+    }, delayMs);
   };
 
   const clearBillingOpenFallback = () => {
@@ -3842,7 +3874,9 @@ export default function App() {
       outputVideoRef.current.muted = false;
     }
 
-    const qualitySize = getOutputQualityConfig(outputQuality);
+    const portraitLongSide = outputQuality === "360p" ? 640 : 960;
+    setReferenceHoldVisible(true);
+    scheduleReferenceReveal(10000); // hard ceiling if subscription event never fires
     const portraitCamera = isMobileWebStudio || isMobileLayout || isMobileUserAgent();
     setStatus("CONNECTING TO VIDU RENDERER...");
     const controller = await startViduEditing({
@@ -3852,8 +3886,8 @@ export default function App() {
       imageUrl,
       editingType,
       deviceId: selectedVideoDeviceIdRef.current || undefined,
-      videoWidth: portraitCamera ? Math.min(qualitySize.virtualWidth, qualitySize.virtualHeight) : undefined,
-      videoHeight: portraitCamera ? Math.max(qualitySize.virtualWidth, qualitySize.virtualHeight) : undefined,
+      videoWidth: portraitCamera ? Math.round((portraitLongSide * 9) / 16) : undefined,
+      videoHeight: portraitCamera ? portraitLongSide : undefined,
       audioEnabled,
       audioDeviceId: isMobileWebStudio ? undefined : selectedAudioDeviceIdRef.current || undefined,
       localVideo: localVideoRef.current,
@@ -3893,6 +3927,9 @@ export default function App() {
         };
         syncStream();
         outputStreamSyncTimerRef.current = window.setInterval(syncStream, 100);
+        // Reveal transformed stream 3s after subscription so the initial raw webcam
+        // pass-through never flashes before the character is rendered.
+        scheduleReferenceReveal(3000);
         setStatus("VIDU LIVE — EDITING ACTIVE");
         if (!suppressMobileTheaterRef.current && shouldUseMobileTheater()) {
           void enterOutputTheater({ silent: true, force: true, requireStream: false });
@@ -4363,11 +4400,8 @@ export default function App() {
 
     try {
       await startViduSession();
-      // Session is up (camera publishing / RTC joined). Bill only once the
-      // edited output actually starts rendering frames.
-      if (isRunningRef.current) {
-        firstFrameBillingCancelRef.current = armFirstFrameBilling();
-      }
+      // Billing arms once the reference hold lifts (see scheduleReferenceReveal)
+      // so warm-up pass-through seconds are not billed as transformed output.
     } catch (viduErr) {
       lastTransformFailRef.current = viduErr?.message || String(viduErr || "Vidu session failed");
       console.error(viduErr);
@@ -4428,6 +4462,9 @@ export default function App() {
       void viduController.hangup();
     }
     clearBillingOpenFallback();
+    clearReferenceRevealTimer();
+    setReferenceHoldVisible(false);
+    elapsedSecondsRef.current = 0;
     transformOutputReadyRef.current = false;
     if (firstFrameBillingCancelRef.current) {
       firstFrameBillingCancelRef.current();
@@ -6176,6 +6213,14 @@ export default function App() {
               )}
               <div style={styles.fixedOutputContainer} className={`itc-fixed-output${isRunning ? " itc-live" : ""}${sceneTransitionActive ? " itc-scene-transitioning" : ""}`}>
                 <video ref={outputVideoRef} autoPlay playsInline style={styles.outputVideo} className="itc-output-video" />
+                {isRunning && referenceHoldVisible && (
+                  <div className="itc-output-ref-hold">
+                    {imagePreview && (
+                      <img src={imagePreview} alt="Character reference" className="itc-output-ref-hold-img" />
+                    )}
+                    <span className="itc-output-ref-hold-label">Preparing character…</span>
+                  </div>
+                )}
                 {sceneTransitionActive && isRunning && (
                   <div className="itc-scene-transition-overlay" aria-live="polite">
                     <div className="itc-scene-transition-bar-track">

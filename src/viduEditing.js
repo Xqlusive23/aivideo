@@ -228,12 +228,13 @@ export class ViduEditingController {
     if (this.ended) throw new Error("Vidu session was stopped.");
 
     const portraitCapture = this.videoWidth > 0 && this.videoHeight > 0;
+    // AliRTC reads maxSendFrameRate (not frameRate) and maps bitrate -> maxBitrate.
     const cameraConfig = portraitCapture
       ? {
           width: this.videoWidth,
           height: this.videoHeight,
-          frameRate: 30,
-          bitrate: 2000,
+          maxSendFrameRate: 24,
+          bitrate: 1600,
           ...(this.deviceId ? { deviceId: this.deviceId } : { cameraDirection: 1 }),
         }
       : this.deviceId
@@ -294,10 +295,13 @@ export class ViduEditingController {
       } catch {
         /* keep publishing */
       }
+      await this._enforcePortraitCamera(this.videoWidth, this.videoHeight);
       clearTimeout(this.cameraConfigTimer);
       this.cameraConfigTimer = setTimeout(() => {
         if (!this.ended && this.engine === engine) {
-          engine.setCameraCapturerConfiguration(cameraConfig).catch(() => {});
+          Promise.resolve(engine.setCameraCapturerConfiguration(cameraConfig).catch(() => {}))
+            .then(() => this._enforcePortraitCamera(this.videoWidth, this.videoHeight))
+            .catch(() => {});
         }
       }, 1000);
     }
@@ -387,6 +391,43 @@ export class ViduEditingController {
       this.ended = true;
       this._cleanupMedia();
     });
+  }
+
+  async _enforcePortraitCamera(targetWidth, targetHeight) {
+    const engine = this.engine;
+    if (!engine || this.ended || !engine.getVideoTrack) return;
+    try {
+      const rawTrack = await engine.getVideoTrack({ streamType: 0 });
+      const track = rawTrack?.applyConstraints
+        ? rawTrack
+        : (rawTrack?.originVideoTrack || rawTrack?.track || null);
+      if (!track?.applyConstraints) return;
+      // ideal constraints never throw OverconstrainedError (exact numbers in
+      // setCameraCapturerConfiguration do fail silently and leave 640x480 landscape).
+      await track
+        .applyConstraints({
+          width: { ideal: targetWidth },
+          height: { ideal: targetHeight },
+          frameRate: { ideal: 24, max: 24 },
+        })
+        .catch(() => {});
+      const settings = track.getSettings?.() || {};
+      if (settings.width && settings.height && settings.width < settings.height) {
+        console.info("[vidu] camera portrait size:", settings.width, settings.height);
+        return;
+      }
+      // Fallback: explicit portrait sizes if browser ignored ideals.
+      for (const [w, h] of [[540, 960], [720, 1280], [480, 854], [360, 640]]) {
+        await track.applyConstraints({ width: { exact: w }, height: { exact: h } }).catch(() => {});
+        const s = track.getSettings?.() || {};
+        if (s.width && s.height && s.width < s.height) {
+          console.info("[vidu] camera portrait size (exact fallback):", s.width, s.height);
+          return;
+        }
+      }
+    } catch {
+      /* keep publishing */
+    }
   }
 
   switchPrompt({ imageUrl, editingType } = {}) {

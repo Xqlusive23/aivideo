@@ -6831,3 +6831,66 @@ html.itc-desktop-app body {
   height: 100% !important;
   object-fit: contain !important;
 }
+
+
+/* Reference hold poster while Vidu warms up (hides raw webcam pass-through). */
+.itc-output-ref-hold {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  background: #000 !important;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.itc-output-ref-hold-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #000;
+}
+
+.itc-output-ref-hold-label {
+  position: absolute;
+  bottom: calc(24px + env(safe-area-inset-bottom, 0px));
+  z-index: 1;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.78);
+  color: #f8fafc;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* Live smoothness on mobile: no full-screen box-shadow animations, blurs or filters. */
+.itc-app-mobile .itc-fixed-output.itc-live,
+.itc-app.itc-mobile-theater .itc-fixed-output {
+  animation: none !important;
+  box-shadow: none !important;
+  transition: none !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+.itc-app.itc-mobile-theater .itc-output-live-bar {
+  display: none !important;
+}
+
+.itc-app.itc-mobile-theater .itc-mobile-theater-btn,
+.itc-app.itc-mobile-theater .itc-output-fullscreen-toggle {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+  box-shadow: none !important;
+  transition: none !important;
+}
+
+.itc-app.itc-mobile-theater .itc-fixed-output video {
+  filter: none !important;
+  transform: none !important;
+  transition: none !important;
+  will-change: auto !important;
+}
