@@ -231,19 +231,27 @@ async function ensureJava25() {
   if (fs.existsSync(bundledJava) && (await isJava25OrNewer(bundledJava))) return bundledJava;
 
   log("Downloading Temurin JRE 25 for Signal runtime...");
-  const rel = await fetch("https://api.github.com/repos/adoptium/temurin25-binaries/releases/latest", {
-    headers: { "User-Agent": "InspireTech-Studio" },
-    signal: AbortSignal.timeout(30000),
-  }).then((r) => r.json());
+  // Direct release download URLs (never use api.github.com unauthenticated on shared
+  // cloud egress IPs — GitHub API rate limits cause spurious 403 failures).
   const archSlug = process.arch === "arm64" ? "aarch64" : "x64";
-  const osSlug = IS_WIN ? "windows" : "linux";
-  const ext = IS_WIN ? "\\.zip$" : "\\.tar\\.gz$";
-  const re = new RegExp(`^OpenJDK25U-jre_${archSlug}_${osSlug}_hotspot_.*${ext}`);
-  const asset = (rel.assets || []).find((a) => re.test(a.name));
-  if (!asset?.browser_download_url) throw new Error("Could not find Temurin JRE 25 download asset.");
+  const jre25Base = "https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2";
+  const jreUrl = IS_WIN
+    ? null
+    : `${jre25Base}/OpenJDK25U-jre_${archSlug}_linux_hotspot_25.0.5.1_2.tar.gz`;
 
   const archivePath = path.join(RUNTIME_DIR, IS_WIN ? "jre25.zip" : "jre25.tar.gz");
-  const dl = await fetch(asset.browser_download_url, { redirect: "follow", signal: AbortSignal.timeout(240000) });
+  let downloadUrl = jreUrl;
+  if (!downloadUrl) {
+    // Windows fallback (rare — local machines normally already have Java 25)
+    const rel = await fetch("https://api.github.com/repos/adoptium/temurin25-binaries/releases/tags/jdk-25.0.5.1%2B2", {
+      headers: { "User-Agent": "InspireTech-Studio" },
+      signal: AbortSignal.timeout(30000),
+    }).then((r) => r.json());
+    const asset = (rel.assets || []).find((a) => a.name.startsWith(`OpenJDK25U-jre_${archSlug}_windows_hotspot_`) && a.name.endsWith(".zip"));
+    downloadUrl = asset?.browser_download_url;
+  }
+  if (!downloadUrl) throw new Error("Could not resolve Temurin JRE 25 download URL.");
+  const dl = await fetch(downloadUrl, { redirect: "follow", signal: AbortSignal.timeout(240000) });
   if (!dl.ok) throw new Error(`JRE download failed (HTTP ${dl.status}).`);
   fs.writeFileSync(archivePath, Buffer.from(await dl.arrayBuffer()));
 
@@ -366,10 +374,14 @@ export function registerSignalRoutes(app, { db, requireToken }) {
     created_at INTEGER NOT NULL
   )`);
 
-  void ensureDaemon().catch((e) => {
-    lastDaemonError = e?.message || String(e);
-    console.warn("[signal] Daemon warmup failed:", lastDaemonError);
-  });
+  const warmupAttempt = (n) => {
+    void ensureDaemon().then(() => { lastDaemonError = ""; }).catch((e) => {
+      lastDaemonError = e?.message || String(e);
+      console.warn(`[signal] Daemon warmup attempt ${n} failed:`, lastDaemonError);
+      if (n < 3) setTimeout(() => warmupAttempt(n + 1), 20000);
+    });
+  };
+  warmupAttempt(1);
 
   const getLinkedIdentifier = async (token) => {
     await ensureDaemon();
@@ -611,6 +623,13 @@ export function getSignalBridgeState() {
   if (daemonReady && daemonChild && daemonChild.exitCode === null) return "ready";
   if (ensurePromise) return "installing";
   return "stopped";
+}
+
+export function getSignalDiagnostics() {
+  return {
+    signalDaemon: getSignalBridgeState(),
+    signalLastError: String(lastDaemonError || "").slice(0, 240),
+  };
 }
 
 function rowLabel(db, token) {

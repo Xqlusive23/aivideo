@@ -26,7 +26,7 @@ import { WebSocket, WebSocketServer } from "ws";
 import { createCallRoomManager } from "./callRooms.js";
 import { registerTelegramRoutes, getTelegramDiagnostics } from "./telegramBridge.js";
 import { registerWhatsAppRoutes, getWhatsAppDiagnostics } from "./whatsappBridge.js";
-import { registerSignalRoutes, getSignalBridgeState } from "./signalBridge.js";
+import { registerSignalRoutes, getSignalDiagnostics } from "./signalBridge.js";
 import { registerZoomRoutes } from "./zoomBridge.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -1072,7 +1072,7 @@ app.get("/api/health", (_req, res) => {
     ok: true,
     ...getTelegramDiagnostics(),
     ...getWhatsAppDiagnostics(),
-    signalDaemon: getSignalBridgeState(),
+    ...getSignalDiagnostics(),
   });
 });
 
