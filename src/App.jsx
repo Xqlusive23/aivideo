@@ -9,6 +9,8 @@ import {
   ExternalCallAppWorkspace,
 } from "./CallAppsWorkspace.jsx";
 import WhatsAppWorkspace from "./WhatsAppWorkspace.jsx";
+import MessengerWorkspace from "./MessengerWorkspace.jsx";
+import ZangiWorkspace from "./ZangiWorkspace.jsx";
 import SignalWorkspace from "./SignalWorkspace.jsx";
 import ZoomWorkspace from "./ZoomWorkspace.jsx";
 import { telegramApi } from "./telegram.js";
@@ -600,6 +602,13 @@ export default function App() {
   const whatsappCallVideoRef = useRef(null);
   const whatsappRemoteImgRef = useRef(null);
   const whatsappRemoteUrlRef = useRef("");
+  const [, setMessengerStatus] = useState(null);
+  const [messengerConnected, setMessengerConnected] = useState(false);
+  const [messengerCall, setMessengerCall] = useState(null);
+  const [messengerRemoteReady, setMessengerRemoteReady] = useState(false);
+  const messengerCallVideoRef = useRef(null);
+  const messengerRemoteImgRef = useRef(null);
+  const messengerRemoteUrlRef = useRef("");
   const [, setSignalStatus] = useState(null);
   const [signalConnected, setSignalConnected] = useState(false);
   const referenceRevealTimerRef = useRef(null);
@@ -4326,6 +4335,15 @@ export default function App() {
     } catch { /* sidecar may still be bootstrapping */ }
   }, [accessToken]);
 
+  const loadMessengerStatus = useCallback(async () => {
+    if (!accessToken) return;
+    try {
+      const data = await telegramApi("/api/messenger/status", { token: accessToken });
+      setMessengerStatus(data);
+      setMessengerConnected(Boolean(data?.connected));
+    } catch { /* sidecar may still be bootstrapping */ }
+  }, [accessToken]);
+
   const loadSignalStatus = useCallback(async () => {
     if (!accessToken) return;
     try {
@@ -4339,7 +4357,12 @@ export default function App() {
     if (!accessToken || !isMobileWebStudio) return;
     void loadWhatsappStatus();
     void loadSignalStatus();
-  }, [accessToken, isMobileWebStudio, mobileWorkspace, loadWhatsappStatus, loadSignalStatus]);
+    // Only probe Messenger browser session inside Messenger workspace so idle
+    // Chromium is not launched when user is on Studio or other apps.
+    if (mobileWorkspace === "connect" && selectedCallApp?.packageName === "com.facebook.orca") {
+      void loadMessengerStatus();
+    }
+  }, [accessToken, isMobileWebStudio, mobileWorkspace, selectedCallApp?.packageName, loadWhatsappStatus, loadSignalStatus, loadMessengerStatus]);
 
   const endWhatsappCall = useCallback(async () => {
     try {
@@ -4544,6 +4567,213 @@ export default function App() {
     if (video.srcObject !== stream) video.srcObject = stream;
     if (stream) video.play?.().catch(() => {});
   }, [outputStream, hasWhatsappCallOverlay]);
+
+  // === Messenger native status & calls (messenger.com browser session) ===
+  const endMessengerCall = useCallback(async () => {
+    try {
+      await telegramApi("/api/messenger/call/end", { token: accessToken, method: "POST", body: { reason: "user_end" } });
+    } catch { /* ignore */ }
+    suppressMobileTheaterRef.current = false;
+    stopTransformationRef.current?.();
+    setMessengerCall(null);
+  }, [accessToken]);
+
+  const startMessengerCall = async (chat) => {
+    const contact = chat?.id ? { id: chat.id, name: chat.name || "Messenger contact" } : null;
+    if (!contact) { setCallAppError("Pick a Messenger chat to call first."); return; }
+    if (!selectedFile) { setCallAppError("Select a reference image in Studio first."); return; }
+    setCallAppError("");
+    setTelegramChatBusy(true);
+    suppressMobileTheaterRef.current = true;
+    try {
+      if (mobileOutputFocus) await exitOutputTheater();
+      if (messengerCall) await endMessengerCall();
+      suppressMobileTheaterRef.current = true;
+      setMessengerCall({ contact, status: "starting", statusText: "Opening Messenger & placing call..." });
+      const callStart = telegramApi("/api/messenger/call/start", {
+        token: accessToken,
+        method: "POST",
+        body: { threadId: contact.id, chatId: contact.id, contactName: contact.name },
+      });
+      const transformStart = !isRunningRef.current ? startTransformation() : Promise.resolve();
+      await callStart;
+      setMessengerCall((prev) => (prev ? { ...prev, status: "ringing", statusText: "Ringing on Messenger..." } : prev));
+      await transformStart;
+      if (!isRunningRef.current) {
+        throw new Error(lastTransformFailRef.current
+          ? `Live transformation did not start: ${lastTransformFailRef.current}`
+          : "Live transformation did not start.");
+      }
+    } catch (e) {
+      const msg = e?.message || "Could not start Messenger call.";
+      setCallAppError(msg);
+      if (e?.data?.checkpoint || e?.data?.needsLogin) {
+        setMessengerConnected(false);
+      }
+      try { await telegramApi("/api/messenger/call/end", { token: accessToken, method: "POST", body: { reason: msg } }); } catch { /* ignore */ }
+      stopTransformationRef.current?.();
+      setMessengerCall(null);
+      suppressMobileTheaterRef.current = false;
+    } finally {
+      setTelegramChatBusy(false);
+    }
+  };
+
+  const hasActiveMessengerCall = Boolean(messengerCall);
+  useEffect(() => {
+    if (!hasActiveMessengerCall || !accessToken) return undefined;
+    let cancelled = false;
+    let terminal = false;
+    const labels = {
+      starting: "Opening Messenger & placing call...",
+      ringing: "Ringing on Messenger...",
+      active: "Live on Messenger",
+      ended: "Call ended",
+      error: "Call failed",
+    };
+    const poll = async () => {
+      if (cancelled || terminal) return;
+      try {
+        const data = await telegramApi("/api/messenger/call/status", { token: accessToken });
+        if (cancelled) return;
+        const st = data?.call?.status || "ringing";
+        if (st === "idle") return;
+        const detail = st === "error" && data?.call?.error ? data.call.error : labels[st] || "Ringing on Messenger...";
+        setMessengerCall((prev) => (prev ? { ...prev, status: st, statusText: detail } : prev));
+        if (["ended", "declined", "busy", "missed", "error"].includes(st)) {
+          terminal = true;
+          suppressMobileTheaterRef.current = false;
+          if (st === "error") setCallAppError(detail);
+          stopTransformationRef.current?.();
+          window.setTimeout(() => setMessengerCall(null), st === "error" ? 5000 : 3200);
+        }
+      } catch { /* keep polling */ }
+    };
+    void poll();
+    const id = window.setInterval(poll, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [hasActiveMessengerCall, accessToken]);
+
+  const isMessengerCallFeeding = Boolean(messengerCall && !["ended", "declined", "busy", "missed", "error"].includes(messengerCall.status));
+  useEffect(() => {
+    if (!isMessengerCallFeeding || !accessToken) {
+      if (messengerRemoteUrlRef.current) {
+        URL.revokeObjectURL(messengerRemoteUrlRef.current);
+        messengerRemoteUrlRef.current = "";
+      }
+      if (messengerRemoteImgRef.current) messengerRemoteImgRef.current.removeAttribute("src");
+      setMessengerRemoteReady(false);
+      return undefined;
+    }
+    let cancelled = false;
+    let inFlight = false;
+    let shown = false;
+    const initialImg = messengerRemoteImgRef.current;
+    const poll = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 5000);
+      try {
+        const res = await fetch(`${LEDGER_URL}/api/messenger/call/remote-frame`, {
+          headers: { "X-Access-Token": normalizeAccessToken(accessToken), "X-Client-Platform": "mobile" },
+          signal: controller.signal,
+        });
+        if (!res.ok || res.status === 204 || cancelled) return;
+        const blob = await res.blob();
+        if (!blob || blob.size === 0 || cancelled) return;
+        const url = URL.createObjectURL(blob);
+        if (messengerRemoteImgRef.current) messengerRemoteImgRef.current.src = url;
+        if (messengerRemoteUrlRef.current) URL.revokeObjectURL(messengerRemoteUrlRef.current);
+        messengerRemoteUrlRef.current = url;
+        if (!shown) { shown = true; setMessengerRemoteReady(true); }
+      } catch { /* keep polling */ } finally {
+        window.clearTimeout(timeoutId);
+        inFlight = false;
+      }
+    };
+    const id = window.setInterval(poll, 200);
+    void poll();
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+      if (messengerRemoteUrlRef.current) {
+        URL.revokeObjectURL(messengerRemoteUrlRef.current);
+        messengerRemoteUrlRef.current = "";
+      }
+      if (initialImg) initialImg.removeAttribute("src");
+    };
+  }, [isMessengerCallFeeding, accessToken]);
+
+  useEffect(() => {
+    if (!isMessengerCallFeeding || !accessToken) return undefined;
+    let cancelled = false;
+    let sending = false;
+    const canvas = document.createElement("canvas");
+    canvas.width = 540;
+    canvas.height = 960;
+    const ctx = canvas.getContext("2d", { alpha: false });
+    const pushFrame = () => {
+      if (cancelled || sending || !ctx) return;
+      const callVideo = messengerCallVideoRef.current;
+      const video = callVideo && callVideo.readyState >= 2 && callVideo.videoWidth > 0
+        ? callVideo
+        : (outputCaptureVideoRef.current || outputVideoRef.current);
+      if (!video || video.readyState < 2 || !video.videoWidth) return;
+      sending = true;
+      try {
+        drawVideoFrame(ctx, video, canvas.width, canvas.height, "cover", { fast: true });
+      } catch {
+        sending = false;
+        return;
+      }
+      canvas.toBlob((blob) => {
+        if (cancelled || !blob || blob.size === 0) { sending = false; return; }
+        const controller = new AbortController();
+        const timeoutId = window.setTimeout(() => controller.abort(), 4000);
+        fetch(`${LEDGER_URL}/api/messenger/call/frame`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "image/jpeg",
+            "X-Access-Token": normalizeAccessToken(accessToken),
+            "X-Client-Platform": "mobile",
+          },
+          body: blob,
+          signal: controller.signal,
+        }).catch(() => {}).finally(() => {
+          window.clearTimeout(timeoutId);
+          sending = false;
+        });
+      }, "image/jpeg", 0.72);
+    };
+    const id = window.setInterval(pushFrame, 66);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [isMessengerCallFeeding, accessToken]);
+
+  useEffect(() => {
+    if (!isMessengerCallFeeding || outputStream) return undefined;
+    const id = window.setInterval(() => {
+      const s = outputCaptureVideoRef.current?.srcObject || null;
+      if (s) setOutputStream(s);
+    }, 200);
+    return () => window.clearInterval(id);
+  }, [isMessengerCallFeeding, outputStream]);
+
+  const hasMessengerCallOverlay = Boolean(messengerCall && !messengerCall.minimized);
+  useEffect(() => {
+    const video = messengerCallVideoRef.current;
+    if (!video || !hasMessengerCallOverlay) return;
+    const stream = outputStream || outputCaptureVideoRef.current?.srcObject || null;
+    if (stream && !outputStream) setOutputStream(stream);
+    if (video.srcObject !== stream) video.srcObject = stream;
+    if (stream) video.play?.().catch(() => {});
+  }, [outputStream, hasMessengerCallOverlay]);
 
   const startTransformation = async () => {
     // isRunning is React state — it doesn't update synchronously, so a fast
@@ -5721,6 +5951,7 @@ export default function App() {
               telegramConnected={telegramConnected}
               whatsappConnected={whatsappConnected}
               signalConnected={signalConnected}
+              messengerConnected={messengerConnected}
               isRunning={isRunning}
               selectedFile={selectedFile}
               onSelectApp={(app) => {
@@ -5874,6 +6105,27 @@ export default function App() {
                   onStartCall={(chat) => void startWhatsappCall(chat)}
                   onStatusChange={(st) => { setWhatsappStatus(st); if (st) setWhatsappConnected(Boolean(st.connected)); }}
                   onBack={() => { setCallAppError(""); openMobileTab("apps"); }}
+                />
+              ) : selectedCallApp.packageName === "com.facebook.orca" ? (
+                <MessengerWorkspace
+                  accessToken={accessToken}
+                  onStartCall={(chat) => void startMessengerCall(chat)}
+                  onStatusChange={(st) => { setMessengerStatus(st); if (st) setMessengerConnected(Boolean(st.connected)); }}
+                  callAppError={callAppError}
+                  onBack={() => { setCallAppError(""); openMobileTab("apps"); }}
+                />
+              ) : selectedCallApp.packageName === "com.beint.zangi" ? (
+                <ZangiWorkspace
+                  app={selectedCallApp}
+                  isRunning={isRunning}
+                  selectedFile={selectedFile}
+                  imagePreview={imagePreview}
+                  onBack={() => { setCallAppError(""); openMobileTab("apps"); }}
+                  onOpenStudio={() => openMobileTab("studio")}
+                  onOpenRoomLink={() => {
+                    setCallLinkMode(isRunning ? "quick" : "guided");
+                    setCallLinkOpen(true);
+                  }}
                 />
               ) : selectedCallApp.packageName === "org.thoughtcrime.securesms" ? (
                 <SignalWorkspace
@@ -6661,6 +6913,44 @@ export default function App() {
           {callAppError && <div className="itc-call-share-error" style={{ marginBottom: 8 }}>{callAppError}</div>}
           <button type="button" className="itc-btn itc-btn-stop itc-tg-call-end" onClick={() => void endWhatsappCall()}>
             {["ended", "declined", "busy", "missed", "error"].includes(whatsappCall.status) ? "Close" : "End call"}
+          </button>
+        </div>
+      </div>
+    )}
+    {messengerCall && !messengerCall.minimized && (
+      <div className="itc-tg-call-screen">
+        <div className="itc-tg-call-blank" />
+        <video
+          ref={messengerCallVideoRef}
+          autoPlay
+          playsInline
+          muted
+          className="itc-tg-call-image"
+          style={{ display: outputStream ? "block" : "none" }}
+        />
+        <div className="itc-tg-call-top">
+          <span className="itc-tg-avatar itc-wa-avatar" style={{ background: "#0084ff" }}>{(messengerCall.contact?.name || "?").charAt(0)}</span>
+          <div className="itc-tg-header-meta">
+            <div className="itc-tg-chat-name">{messengerCall.contact?.name}</div>
+            <div className="itc-tg-chat-sub">{messengerCall.statusText || "Ringing on Messenger..."}</div>
+          </div>
+        </div>
+        <div className="itc-tg-pip">
+          <img ref={messengerRemoteImgRef} alt="Recipient camera" style={{ display: messengerRemoteReady ? "block" : "none" }} />
+          {!messengerRemoteReady && (
+            <div className="itc-tg-pip-empty">
+              <span className="itc-tg-avatar itc-tg-avatar-lg">{(messengerCall.contact?.name || "?").charAt(0)}</span>
+            </div>
+          )}
+          <span className="itc-tg-pip-label">{messengerCall.contact?.name || "Recipient"}</span>
+        </div>
+        <div className="itc-tg-call-bottom">
+          <div className="itc-tg-call-ref">
+            <span>{messengerCall.statusText || "Messenger video call"}</span>
+          </div>
+          {callAppError && <div className="itc-call-share-error" style={{ marginBottom: 8 }}>{callAppError}</div>}
+          <button type="button" className="itc-btn itc-btn-stop itc-tg-call-end" onClick={() => void endMessengerCall()}>
+            {["ended", "declined", "busy", "missed", "error"].includes(messengerCall.status) ? "Close" : "End call"}
           </button>
         </div>
       </div>

@@ -173,6 +173,35 @@ public class CallAppsPlugin extends Plugin {
         String phone = call.getString("phone", "");
         PackageManager pm = getContext().getPackageManager();
 
+        if ("open".equals(mode)) {
+            // Launch the target app directly to its home screen — never open a share
+            // sheet or send a link message on the user's behalf.
+            Intent launch = null;
+            if (!packageName.isEmpty() && isInstalled(pm, packageName)) {
+                launch = pm.getLaunchIntentForPackage(packageName);
+            }
+            if (launch == null) {
+                JSObject notInstalled = new JSObject();
+                notInstalled.put("launched", false);
+                notInstalled.put("error", "App is not installed on this device.");
+                call.resolve(notInstalled);
+                return;
+            }
+            launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            try {
+                getContext().startActivity(launch);
+                JSObject result = new JSObject();
+                result.put("launched", true);
+                call.resolve(result);
+            } catch (Exception ex) {
+                JSObject err = new JSObject();
+                err.put("launched", false);
+                err.put("error", ex.getMessage() != null ? ex.getMessage() : "Could not open app.");
+                call.resolve(err);
+            }
+            return;
+        }
+
         Intent intent;
         if ("dial".equals(mode)) {
             String digits = phone == null ? "" : phone.replaceAll("[^0-9+]", "");

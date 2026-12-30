@@ -149,10 +149,24 @@ export async function openWithApp({ packageName, mode = "share", url = "", text 
   const plugin = getPlugin();
   if (plugin?.openWithApp) {
     try {
-      return await plugin.openWithApp({ packageName, mode, url, text, phone });
+      const res = await plugin.openWithApp({ packageName, mode, url, text, phone });
+      if (mode === "open" && res?.launched === false && !res?.error) {
+        return { launched: false, error: "App is not installed on this device." };
+      }
+      return res;
     } catch (err) {
       return { launched: false, error: err?.message || String(err) };
     }
+  }
+
+  if (mode === "open") {
+    const known = KNOWN_CALL_APPS.find((a) => a.packageName === packageName);
+    const targetUrl = known?.webUrl && /^https?:/i.test(known.webUrl) ? known.webUrl : "";
+    if (targetUrl && typeof window !== "undefined") {
+      window.open(targetUrl, "_blank", "noopener,noreferrer");
+      return { launched: true };
+    }
+    return { launched: false, error: "Direct app launch is available in the InspireTech Android app." };
   }
 
   if (packageName === "org.thoughtcrime.securesms") {
@@ -178,7 +192,10 @@ export async function openWithApp({ packageName, mode = "share", url = "", text 
   } else if (packageName === "org.telegram.messenger") {
     target = `https://t.me/share/url?url=${encodedUrl}&text=${encodedText}`;
   } else if (packageName === "com.beint.zangi") {
-    target = `sms:${phone ? encodeURIComponent(phone) : ""}?body=${encodedText}`;
+    // Zangi uses Private Numbers (not SMS phone numbers) and has no public web chat
+    // client — never fall back to sms:. Open the official site directly on web.
+    if (text) await copyText(text);
+    target = "https://zangi.com/";
   } else if (packageName === "com.viber.voip") {
     target = `viber://forward?text=${encodedText}`;
   } else if (packageName === "com.google.android.apps.messaging") {

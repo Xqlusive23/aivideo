@@ -1,0 +1,13 @@
+{
+  "name": "inspiretech-messenger-sidecar",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Isolated Chromium Messenger (messenger.com) sidecar for native chats and native video calls",
+  "scripts": {
+    "start": "node msn_sidecar.mjs"
+  },
+  "dependencies": {
+    "playwright": "1.66.1"
+  }
+}

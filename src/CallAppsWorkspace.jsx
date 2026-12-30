@@ -57,11 +57,12 @@ export function CallAppsDirectory({
   telegramConnected,
   whatsappConnected = false,
   signalConnected = false,
+  messengerConnected = false,
   isRunning,
   selectedFile,
   onSelectApp,
 }) {
-  const nativePkgs = new Set(["org.telegram.messenger", "com.whatsapp", "org.thoughtcrime.securesms"]);
+  const nativePkgs = new Set(["org.telegram.messenger", "com.whatsapp", "org.thoughtcrime.securesms", "com.facebook.orca"]);
   return (
     <div className="itc-cdir-page">
       <div className="itc-cdir-head">
@@ -115,10 +116,16 @@ export function CallAppsDirectory({
 
       <div className="itc-cdir-section-label">More native accounts</div>
       <div className="itc-cdir-grid">
-        {apps.filter((a) => a.packageName === "com.whatsapp" || a.packageName === "org.thoughtcrime.securesms").map((app) => {
+        {apps.filter((a) => a.packageName === "com.whatsapp" || a.packageName === "org.thoughtcrime.securesms" || a.packageName === "com.facebook.orca").map((app) => {
           const meta = getCallWorkspaceMeta(app);
           const isWa = app.packageName === "com.whatsapp";
-          const connected = isWa ? whatsappConnected : signalConnected;
+          const isSignal = app.packageName === "org.thoughtcrime.securesms";
+          const connected = isWa ? whatsappConnected : (isSignal ? signalConnected : messengerConnected);
+          const connectedLabel = isWa
+            ? "Linked · chats & calls ready"
+            : isSignal
+            ? "Linked · E2EE chats ready"
+            : "Signed in · chats & video calls ready";
           return (
             <button
               key={app.packageName}
@@ -134,7 +141,7 @@ export function CallAppsDirectory({
               <strong className="itc-cdir-card-name">{app.label}</strong>
               <span className={`itc-cdir-status${connected ? " is-connected" : ""}`}>
                 <span className="itc-cdir-dot" />
-                {connected ? (isWa ? "Linked · chats & calls ready" : "Linked · E2EE chats ready") : meta.capabilityLabel}
+                {connected ? connectedLabel : meta.capabilityLabel}
               </span>
               <p className="itc-cdir-card-desc">{meta.hubTagline}</p>
             </button>
@@ -171,7 +178,7 @@ export function CallAppsDirectory({
         <div>
           <strong>Why some apps connect differently</strong>
           <p>
-            Telegram and WhatsApp run native chats and video calls directly inside InspireTech. Signal links as an official Linked Device for native E2EE chats. Zoom joins via the official Zoom SDK. Other external apps (Messenger, Viber, Zangi) use native app handoff or room invites.
+            Telegram and WhatsApp run native chats and video calls directly inside InspireTech. Messenger runs Meta's official web client for real chats and native video calls. Signal links as an official Linked Device for E2EE chats. Zoom uses the official Zoom SDK. Zangi and Viber launch their official mobile apps directly without links, or share private room invites.
           </p>
         </div>
       </div>
@@ -456,7 +463,7 @@ export function ExternalCallAppWorkspace({
     try {
       const res = await openWithApp({
         packageName: app.packageName,
-        mode: "dial",
+        mode: phone.trim() ? "dial" : "open",
         phone: phone.trim(),
         text: "Let's start a live call",
       });

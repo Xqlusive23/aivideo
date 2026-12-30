@@ -94,7 +94,16 @@ async function ensureWaDeps() {
     const args = ["install", "--no-audit", "--no-fund", "--omit=dev", "--cache", npmCache];
     const runNpm = async () => {
       try {
-        await runFile(process.platform === "win32" ? "npm.cmd" : "npm", args, {
+        if (process.platform === "win32") {
+          await runFile("cmd.exe", ["/d", "/s", "/c", "npm", ...args], {
+            cwd: WA_RUNTIME_DIR,
+            timeout: 240000,
+            maxBuffer: 8 * 1024 * 1024,
+            env: { ...process.env },
+          });
+          return;
+        }
+        await runFile("npm", args, {
           cwd: WA_RUNTIME_DIR,
           timeout: 240000,
           maxBuffer: 8 * 1024 * 1024,

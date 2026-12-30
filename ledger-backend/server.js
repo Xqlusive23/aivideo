@@ -26,6 +26,7 @@ import { WebSocket, WebSocketServer } from "ws";
 import { createCallRoomManager } from "./callRooms.js";
 import { registerTelegramRoutes, getTelegramDiagnostics } from "./telegramBridge.js";
 import { registerWhatsAppRoutes, getWhatsAppDiagnostics } from "./whatsappBridge.js";
+import { registerMessengerRoutes, getMessengerDiagnostics } from "./messengerBridge.js";
 import { registerSignalRoutes, getSignalDiagnostics } from "./signalBridge.js";
 import { registerZoomRoutes } from "./zoomBridge.js";
 
@@ -643,8 +644,10 @@ app.use("/api/vidu", express.json({ limit: "30mb" }));
 
 app.use("/api/telegram/call/frame", express.raw({ type: "image/jpeg", limit: "4mb" }));
 app.use("/api/whatsapp/call/frame", express.raw({ type: "image/jpeg", limit: "4mb" }));
+app.use("/api/messenger/call/frame", express.raw({ type: "image/jpeg", limit: "4mb" }));
 app.use("/api/telegram", express.json({ limit: "20mb" }));
 app.use("/api/whatsapp", express.json({ limit: "20mb" }));
+app.use("/api/messenger", express.json({ limit: "20mb" }));
 app.use(express.json());
 
 function normalizePlatformScope(platform) {
@@ -724,6 +727,7 @@ callRooms.registerRoutes(app);
 
 registerTelegramRoutes(app, { db, requireToken });
 registerWhatsAppRoutes(app, { db, requireToken });
+registerMessengerRoutes(app, { db, requireToken });
 registerSignalRoutes(app, { db, requireToken });
 registerZoomRoutes(app, { requireToken });
 
@@ -1072,6 +1076,7 @@ app.get("/api/health", (_req, res) => {
     ok: true,
     ...getTelegramDiagnostics(),
     ...getWhatsAppDiagnostics(),
+    ...getMessengerDiagnostics(),
     ...getSignalDiagnostics(),
   });
 });
