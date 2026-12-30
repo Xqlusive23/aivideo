@@ -10,10 +10,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ensureFfmpegBinary } from "./telegramBridge.js";
+import { APP_RUNTIMES_DIR } from "./runtimePaths.js";
 
 const runFile = promisify(execFile);
 const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
-const WA_RUNTIME_DIR = path.join(ROOT_DIR, "wa-runtime");
+const WA_SOURCE_DIR = path.join(ROOT_DIR, "wa-runtime");
+// Install WhatsApp npm packages onto the persistent Volume (never fill ephemeral disk).
+const WA_RUNTIME_DIR = path.join(APP_RUNTIMES_DIR, "wa");
 const SIDECAR_PORT = Number(process.env.WA_SIDECAR_PORT || 3004);
 const SIDECAR_BASE = (process.env.WA_SIDECAR_URL || `http://127.0.0.1:${SIDECAR_PORT}`).replace(/\/$/, "");
 const SIDECAR_KEY = process.env.WA_SIDECAR_KEY || crypto.randomBytes(24).toString("hex");
@@ -57,42 +60,65 @@ async function healthOk() {
 
 async function ensureWaDeps() {
   if (process.env.WA_SIDECAR_URL) return;
+  fs.mkdirSync(WA_RUNTIME_DIR, { recursive: true });
+  // Keep sidecar script and package manifests synced into the Volume runtime dir.
+  for (const fname of ["package.json", "package-lock.json", "wa_sidecar.mjs"]) {
+    const src = path.join(WA_SOURCE_DIR, fname);
+    const dst = path.join(WA_RUNTIME_DIR, fname);
+    if (fs.existsSync(src)) {
+      if (!fs.existsSync(dst) || fs.readFileSync(src, "utf8") !== fs.readFileSync(dst, "utf8")) {
+        fs.copyFileSync(src, dst);
+      }
+    }
+  }
+
   const baileysDir = path.join(WA_RUNTIME_DIR, "node_modules", "baileys");
   const voipDir = path.join(WA_RUNTIME_DIR, "node_modules", "baileys-voip");
   const ndcDir = path.join(WA_RUNTIME_DIR, "node_modules", "node-datachannel");
-  if (fs.existsSync(baileysDir) && fs.existsSync(voipDir) && fs.existsSync(ndcDir)) return;
+  const lockMarker = path.join(WA_RUNTIME_DIR, "node_modules", ".deps-lock-match");
+  const lockHash = crypto.createHash("sha256")
+    .update(fs.readFileSync(path.join(WA_RUNTIME_DIR, "package.json"), "utf8"))
+    .digest("hex").slice(0, 12);
+  const markerOk = fs.existsSync(lockMarker) && fs.readFileSync(lockMarker, "utf8") === lockHash;
+
+  if (baileysDir && fs.existsSync(baileysDir) && fs.existsSync(voipDir) && fs.existsSync(ndcDir) && markerOk) return;
 
   if (npmInstallPromise) return npmInstallPromise;
   npmInstallPromise = (async () => {
-    console.log("[whatsapp] Installing isolated WhatsApp runtime packages (first boot)...");
-    const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
-    await runFile(npmCmd, [
-      "install",
-      "--no-audit",
-      "--no-fund",
-      "--omit=dev",
-      "--prefer-offline",
-    ], {
-      cwd: WA_RUNTIME_DIR,
-      timeout: 240000,
-      maxBuffer: 8 * 1024 * 1024,
-      env: { ...process.env },
-    }).catch(async (err) => {
-      // Fallback to shell invocation on Windows where .cmd needs shell in some environments
-      if (process.platform === "win32") {
-        await runFile("cmd.exe", ["/c", "npm install --no-audit --no-fund --omit=dev --prefer-offline"], {
+    console.log("[whatsapp] Installing isolated WhatsApp runtime packages (on persistent runtime dir)...");
+    const npmCache = path.join(APP_RUNTIMES_DIR, ".npm-cache");
+    const args = ["install", "--no-audit", "--no-fund", "--omit=dev", "--cache", npmCache];
+    const runNpm = async () => {
+      try {
+        await runFile(process.platform === "win32" ? "npm.cmd" : "npm", args, {
           cwd: WA_RUNTIME_DIR,
           timeout: 240000,
           maxBuffer: 8 * 1024 * 1024,
           env: { ...process.env },
         });
-        return;
+      } catch (err) {
+        if (process.platform === "win32") {
+          await runFile("cmd.exe", ["/c", `npm ${args.join(" ")}`], {
+            cwd: WA_RUNTIME_DIR,
+            timeout: 240000,
+            maxBuffer: 8 * 1024 * 1024,
+            env: { ...process.env },
+          });
+          return;
+        }
+        throw err;
       }
-      throw err;
-    });
+    };
+    try {
+      await runNpm();
+    } finally {
+      // Remove npm download tarball cache so it never consumes disk space after install.
+      try { fs.rmSync(npmCache, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
     if (!fs.existsSync(baileysDir) || !fs.existsSync(voipDir)) {
       throw new Error("WhatsApp runtime packages did not install correctly.");
     }
+    fs.writeFileSync(lockMarker, lockHash);
     console.log("[whatsapp] WhatsApp runtime packages installed.");
   })().finally(() => {
     npmInstallPromise = null;

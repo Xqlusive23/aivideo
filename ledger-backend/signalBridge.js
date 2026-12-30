@@ -11,14 +11,13 @@ import path from "node:path";
 import net from "node:net";
 import { fileURLToPath } from "node:url";
 import QRCode from "qrcode";
+import { APP_RUNTIMES_DIR, extractTarGzUrl, getFreeMb } from "./runtimePaths.js";
 
 const runFile = promisify(execFile);
 const ROOT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const IS_WIN = process.platform === "win32";
 
-const RUNTIME_DIR = process.env.SIGNAL_RUNTIME_DIR || (process.env.RAILWAY_VOLUME_MOUNT_PATH
-  ? path.join(process.env.RAILWAY_VOLUME_MOUNT_PATH, "signal-runtime")
-  : path.join(ROOT_DIR, "signal-runtime"));
+const RUNTIME_DIR = process.env.SIGNAL_RUNTIME_DIR || path.join(APP_RUNTIMES_DIR, "signal");
 
 const DB_ABS_PATH = path.resolve(process.cwd(), process.env.DB_PATH || "ledger.db");
 const CONFIG_DIR = process.env.SIGNAL_CONFIG_DIR || path.join(path.dirname(DB_ABS_PATH), "signal_data");
@@ -225,6 +224,15 @@ async function ensureJava25() {
   const local = await findLocalJava25();
   if (local) return local;
 
+  // Clean stale partial archive files left over from any prior failed download to free space immediately.
+  try {
+    const legacyDir = path.join(ROOT_DIR, "signal-runtime");
+    for (const f of ["jre25.tar.gz", "signal-cli.tar.gz"]) {
+      try { fs.rmSync(path.join(legacyDir, f), { force: true }); } catch { /* ignore */ }
+    }
+    fs.rmSync(path.join(ROOT_DIR, "app-runtimes", "signal", "jre25.tar.gz"), { force: true });
+  } catch { /* ignore */ }
+
   fs.mkdirSync(RUNTIME_DIR, { recursive: true });
   const jreDir = path.join(RUNTIME_DIR, "jre25");
   const bundledJava = path.join(jreDir, "bin", IS_WIN ? "java.exe" : "java");
@@ -251,13 +259,19 @@ async function ensureJava25() {
     downloadUrl = asset?.browser_download_url;
   }
   if (!downloadUrl) throw new Error("Could not resolve Temurin JRE 25 download URL.");
-  const dl = await fetch(downloadUrl, { redirect: "follow", signal: AbortSignal.timeout(240000) });
-  if (!dl.ok) throw new Error(`JRE download failed (HTTP ${dl.status}).`);
-  fs.writeFileSync(archivePath, Buffer.from(await dl.arrayBuffer()));
-
   fs.mkdirSync(jreDir, { recursive: true });
-  if (IS_WIN) {
-    await runFile("tar", ["-xf", archivePath, "-C", jreDir], { timeout: 120000 });
+  if (!IS_WIN) {
+    // Stream directly from network into tar on the Volume — no archive file written to disk.
+    await extractTarGzUrl(downloadUrl, jreDir, 1);
+  } else {
+    const dl = await fetch(downloadUrl, { redirect: "follow", signal: AbortSignal.timeout(240000) });
+    if (!dl.ok) throw new Error(`JRE download failed (HTTP ${dl.status}).`);
+    fs.writeFileSync(archivePath, Buffer.from(await dl.arrayBuffer()));
+    try {
+      await runFile("tar", ["-xf", archivePath, "-C", jreDir], { timeout: 120000 });
+    } finally {
+      try { fs.unlinkSync(archivePath); } catch { /* ignore */ }
+    }
     // Windows zip unpacks into a jdk-25* subfolder — move its contents to jreDir/bin/java.exe root
     if (!fs.existsSync(bundledJava)) {
       const inner = fs.readdirSync(jreDir).find((d) => fs.existsSync(path.join(jreDir, d, "bin", "java.exe")));
@@ -267,10 +281,7 @@ async function ensureJava25() {
         }
       }
     }
-  } else {
-    await runFile("tar", ["-xzf", archivePath, "-C", jreDir, "--strip-components=1"], { timeout: 120000 });
   }
-  try { fs.unlinkSync(archivePath); } catch { /* ignore */ }
 
   if (!(await isJava25OrNewer(bundledJava))) throw new Error("Bundled JRE 25 failed verification.");
   return bundledJava;
@@ -285,12 +296,7 @@ async function ensureSignalCli() {
 
   log(`Downloading signal-cli ${SIGNAL_CLI_VERSION} runtime...`);
   const url = `https://github.com/AsamK/signal-cli/releases/download/v${SIGNAL_CLI_VERSION}/signal-cli-${SIGNAL_CLI_VERSION}.tar.gz`;
-  const archivePath = path.join(RUNTIME_DIR, "signal-cli.tar.gz");
-  const dl = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(300000) });
-  if (!dl.ok) throw new Error(`signal-cli download failed (HTTP ${dl.status}).`);
-  fs.writeFileSync(archivePath, Buffer.from(await dl.arrayBuffer()));
-  await runFile("tar", ["-xzf", archivePath, "-C", RUNTIME_DIR], { timeout: 180000 });
-  try { fs.unlinkSync(archivePath); } catch { /* ignore */ }
+  await extractTarGzUrl(url, RUNTIME_DIR, 0);
 
   cliHome = fs.readdirSync(RUNTIME_DIR).find((d) =>
     d.startsWith("signal-cli-") && fs.existsSync(path.join(RUNTIME_DIR, d, "lib"))
@@ -629,6 +635,7 @@ export function getSignalDiagnostics() {
   return {
     signalDaemon: getSignalBridgeState(),
     signalLastError: String(lastDaemonError || "").slice(0, 240),
+    runtimeFreeMb: getFreeMb(APP_RUNTIMES_DIR),
   };
 }
 

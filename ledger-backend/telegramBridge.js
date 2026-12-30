@@ -15,11 +15,10 @@ const SIDECAR_BASE = (process.env.TELEGRAM_SIDECAR_URL || `http://127.0.0.1:${SI
 // Generate a random per-process key when TELEGRAM_SIDECAR_KEY is not configured (e.g. Railway).
 const SIDECAR_KEY = process.env.TELEGRAM_SIDECAR_KEY || crypto.randomBytes(24).toString("hex");
 
-// Runtime dir persists on Railway's volume when one is attached, otherwise lives beside the backend.
-const RUNTIME_BASE_DIR = process.env.TG_RUNTIME_DIR
-  || (process.env.RAILWAY_VOLUME_MOUNT_PATH
-    ? path.join(process.env.RAILWAY_VOLUME_MOUNT_PATH, "tg-runtime")
-    : ROOT_DIR);
+// Runtime dir lives on the persistent Volume (beside ledger.db / Railway volume mount)
+// so Python venvs and ffmpeg never exhaust Railway's small ephemeral filesystem.
+import { APP_RUNTIMES_DIR } from "./runtimePaths.js";
+const RUNTIME_BASE_DIR = process.env.TG_RUNTIME_DIR || APP_RUNTIMES_DIR;
 const VENV_DIR = IS_WIN ? path.join(ROOT_DIR, ".venv-telegram") : path.join(RUNTIME_BASE_DIR, ".venv-telegram");
 const STANDALONE_PY_DIR = path.join(RUNTIME_BASE_DIR, "python312");
 const DEPS_MARKER = path.join(VENV_DIR, ".telegram-deps-ok");
