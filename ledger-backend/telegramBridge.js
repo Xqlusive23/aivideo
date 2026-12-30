@@ -42,8 +42,11 @@ let lastHealthOkAt = 0;
 
 export function getTelegramBridgeState() {
   if (process.env.TELEGRAM_SIDECAR_URL) return "external";
-  if (lastHealthOkAt && Date.now() - lastHealthOkAt < 15000) return "ready";
+  if (sidecarChild && sidecarChild.exitCode === null) {
+    return lastHealthOkAt ? "ready" : "starting";
+  }
   if (spawnPromise || runtimePromise) return "installing";
+  if (lastHealthOkAt && Date.now() - lastHealthOkAt < 15000) return "ready";
   return "stopped";
 }
 
