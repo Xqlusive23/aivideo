@@ -483,15 +483,19 @@ class UserSession:
 
         vp = VideoParameters(540, 960, 15)
         ap = AudioParameters(48000, 1)
+        # IMPORTANT: MediaSource.SHELL on Linux runs bp::shell(cmd).exe() which calls
+        # environment::find_executable(argv[0]) — a PATH-only search that returns ""
+        # for absolute paths, causing execve("") ENOENT. Pass bare "ffmpeg" (resolved
+        # via PATH; telegramBridge.js prepends our static ffmpeg dir to PATH).
         video_cmd = list_to_cmd([
-            FFMPEG, "-v", "quiet", "-fflags", "nobuffer",
+            "ffmpeg", "-v", "quiet", "-fflags", "nobuffer",
             "-f", "image2pipe", "-vcodec", "mjpeg", "-framerate", "15",
             "-i", f"tcp://127.0.0.1:{self.frame_port}",
             "-f", "rawvideo", "-pix_fmt", "yuv420p", "-r", "15",
             "pipe:1",
         ])
         audio_cmd = list_to_cmd([
-            FFMPEG, "-v", "quiet", "-re", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
+            "ffmpeg", "-v", "quiet", "-re", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
             "-f", "s16le", "-ac", "1", "-ar", "48000", "pipe:1",
         ])
         stream = Stream(

@@ -108,12 +108,9 @@ async function ensureFfmpegBinary() {
   const localFfmpeg = path.join(localBinDir, IS_WIN ? "ffmpeg.exe" : "ffmpeg");
   if (fs.existsSync(localFfmpeg)) return localFfmpeg;
 
-  // Prefer an ffmpeg already on PATH (e.g. locally installed).
-  try {
-    await runFile(IS_WIN ? "where" : "which", ["ffmpeg"], { timeout: 8000 });
-    return "ffmpeg";
-  } catch { /* not on PATH — fetch static binary */ }
-
+  // Always provision our verified static ffmpeg on Linux into bin/ffmpeg so that
+  // bare "ffmpeg" on PATH resolves to it (MediaSource.SHELL needs a PATH-resolvable
+  // bare name on Linux — absolute paths break ntgcalls' bp::shell().exe() lookup).
   const targetDir = path.join(RUNTIME_BASE_DIR, "bin");
   const targetPath = path.join(targetDir, IS_WIN ? "ffmpeg.exe" : "ffmpeg");
   if (!fs.existsSync(targetPath)) {
@@ -221,9 +218,10 @@ async function ensureSidecar() {
       ffmpegBinPath = await ensureFfmpegBinary();
     }
 
-    const ffmpegDir = path.dirname(ffmpegBinPath);
-    const pathParts = [localFfmpegDir, ffmpegDir, process.env.PATH || ""].filter(Boolean);
-    const pathEnv = pathParts.join(path.delimiter);
+    const pathDirs = [];
+    if (path.isAbsolute(ffmpegBinPath)) pathDirs.push(path.dirname(ffmpegBinPath));
+    if (fs.existsSync(localFfmpegDir)) pathDirs.push(localFfmpegDir);
+    const pathEnv = [...pathDirs, process.env.PATH || ""].filter(Boolean).join(path.delimiter);
 
     const logPath = path.join(ROOT_DIR, "tg-sidecar.log");
     const logStream = fs.createWriteStream(logPath, { flags: "a" });
