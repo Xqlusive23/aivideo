@@ -36,6 +36,14 @@ function sanitize(s) {
   return String(s || "").replace(/\b\d{7,}\b/g, "<id>").slice(0, 200);
 }
 
+export async function getWhatsAppSidecarWsTarget() {
+  await ensureSidecar();
+  return {
+    url: `${SIDECAR_BASE.replace(/^http/, "ws")}/internal/call-audio`,
+    headers: { "X-WA-Sidecar-Key": SIDECAR_KEY },
+  };
+}
+
 export function getWhatsAppBridgeState() {
   if (process.env.WA_SIDECAR_URL) return "external";
   if (sidecarChild && sidecarChild.exitCode === null) {

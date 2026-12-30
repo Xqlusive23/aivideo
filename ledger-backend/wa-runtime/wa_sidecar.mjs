@@ -12,6 +12,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { Readable } from "node:stream";
+import { WebSocketServer, WebSocket } from "ws";
 import { fileURLToPath } from "node:url";
 import makeWASocket, { useMultiFileAuthState, DisconnectReason, Browsers } from "baileys";
 import QRCode from "qrcode";
@@ -239,6 +240,7 @@ function clearCallPumps(session) {
   try { c.h264Input?.destroy(); } catch {}
   try { c.jpegReadable?.destroy(); } catch {}
   try { c.audioReadable?.destroy(); } catch {}
+  try { c.remoteAudioStream?.destroy?.(); } catch {}
   if (c.remoteProc) {
     try { c.remoteProc.stdin?.end(); } catch {}
     try { c.remoteProc.kill("SIGKILL"); } catch {}
@@ -386,12 +388,24 @@ async function startCall(session, chatId) {
   session.wantClientKeyframe = true;
 
   const h264Input = new Readable({ read() {} });
+  // Outgoing audio (16 kHz mono s16le, 60 ms = 1920 bytes): pull live mic PCM from
+  // the browser WebSocket bridge (downsampled 48k -> 16k on arrival), zero-filling
+  // with silence when mic muted or queue empty so WebRTC audio cadence never stalls.
   const audioReadable = new Readable({ read() {} });
-  const silenceFrame = Buffer.alloc(1920);
-  audioReadable.push(silenceFrame);
+  session.micSamples = [];
+  audioReadable.push(Buffer.alloc(1920));
   const audioTimer = setInterval(() => {
     if (audioReadable.destroyed) return;
-    if (audioReadable.readableLength < 1920 * 8) audioReadable.push(silenceFrame);
+    if (audioReadable.readableLength < 1920 * 8) {
+      const frame = Buffer.alloc(1920);
+      const mic = session.micSamples || [];
+      if (!session.micMuted && mic.length > 0) {
+        const take = Math.min(960, mic.length);
+        for (let i = 0; i < take; i++) frame.writeInt16LE(mic[i] | 0, i * 2);
+        mic.splice(0, take);
+      }
+      audioReadable.push(frame);
+    }
   }, 60);
 
   const videoPlayer = createVideoPlayer(); // default noSubscriber: 'pause' (reference default)
@@ -456,8 +470,31 @@ async function startCall(session, chatId) {
     log("remote PiP setup skipped:", e?.message || e);
   }
 
+  // Incoming audio from recipient: decoded 16 kHz mono s16le PCM from baileys-voip
+  // CallReceiver -> upsample 16k -> 48k -> forward as tagged binary WS frames to phone.
+  let remoteAudioStream = null;
+  try {
+    remoteAudioStream = call.receiver.subscribe();
+    remoteAudioStream.on("error", () => {});
+    remoteAudioStream.on("data", (chunk) => {
+      try {
+        const pcm48 = upsamplePcm16kTo48k(Buffer.from(chunk));
+        if (!pcm48.length) return;
+        const msg = Buffer.concat([Buffer.from([0x02]), pcm48]);
+        for (const ws of session.audioWsClients || []) {
+          if (ws.readyState === WebSocket.OPEN) {
+            try { ws.send(msg); } catch { /* ignore */ }
+          }
+        }
+      } catch { /* ignore */ }
+    });
+  } catch (e) {
+    log("remote audio subscribe skipped:", e?.message || e);
+  }
+
   session.callRuntime = {
     h264Input,
+    remoteAudioStream,
     audioTimer,
     audioReadable,
     videoPlayer,
@@ -600,6 +637,9 @@ function makeSession(token) {
     hasLiveFrame: false,
     lastCallEnd: null,
     lastDisconnect: null,
+    micSamples: [],
+    micMuted: false,
+    audioWsClients: new Set(),
   };
   return s;
 }
@@ -821,6 +861,11 @@ const server = http.createServer(async (req, res) => {
         qrDataUrl: session.status === "open" ? "" : session.qrDataUrl,
         pairingCode: session.pairingCode,
         error: session.lastError || "",
+        audio: {
+          wsClients: session.audioWsClients?.size || 0,
+          micSamplesQueued: session.micSamples?.length || 0,
+          micMuted: Boolean(session.micMuted),
+        },
       });
     }
 
@@ -1006,6 +1051,81 @@ async function parentWatchdog() {
     try { process.kill(PARENT_PID, 0); } catch { process.exit(0); }
   }, 5000);
 }
+
+// 3-sample boxcar downsample 48 kHz -> 16 kHz s16le mono (anti-alias + simple & fast).
+function downsamplePcm48kTo16k(buf) {
+  const inputFrames = Math.floor(buf.length / 6);
+  if (inputFrames <= 0) return [];
+  const out = new Array(inputFrames);
+  for (let i = 0; i < inputFrames; i++) {
+    const o = i * 6;
+    const s = (buf.readInt16LE(o) + buf.readInt16LE(o + 2) + buf.readInt16LE(o + 4)) / 3;
+    out[i] = Math.max(-32768, Math.min(32767, Math.round(s)));
+  }
+  return out;
+}
+
+// Linear-interpolation upsample 16 kHz -> 48 kHz s16le mono (smooth speech output).
+function upsamplePcm16kTo48k(buf) {
+  const n = buf.length >> 1;
+  if (n <= 0) return Buffer.alloc(0);
+  const out = Buffer.alloc(n * 6);
+  for (let i = 0; i < n; i++) {
+    const s0 = buf.readInt16LE(i * 2);
+    const s1 = i + 1 < n ? buf.readInt16LE((i + 1) * 2) : s0;
+    const d = s1 - s0;
+    const o = i * 6;
+    out.writeInt16LE(s0, o);
+    out.writeInt16LE(Math.round(s0 + d / 3), o + 2);
+    out.writeInt16LE(Math.round(s0 + (2 * d) / 3), o + 4);
+  }
+  return out;
+}
+
+const audioWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+
+server.on("upgrade", (req, socket, head) => {
+  let url;
+  try { url = new URL(req.url || "/", "http://127.0.0.1"); } catch { socket.destroy(); return; }
+  if (url.pathname !== "/internal/call-audio") { socket.destroy(); return; }
+  if (!SIDECAR_KEY || req.headers["x-wa-sidecar-key"] !== SIDECAR_KEY) {
+    socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+    socket.destroy();
+    return;
+  }
+  const token = String(req.headers["x-user-token"] || "").trim();
+  if (!token) { socket.destroy(); return; }
+
+  audioWss.handleUpgrade(req, socket, head, (ws) => {
+    const session = getSession(token);
+    session.audioWsClients = session.audioWsClients || new Set();
+    session.audioWsClients.add(ws);
+    try { ws.send(JSON.stringify({ type: "ready", app: "whatsapp" })); } catch { /* ignore */ }
+
+    ws.on("message", (data, isBinary) => {
+      try {
+        if (isBinary) {
+          const b = Buffer.isBuffer(data) ? data : Buffer.from(data);
+          // Tag 0x01 = browser mic PCM at 48 kHz mono s16le.
+          if (b.length > 7 && b[0] === 0x01) {
+            const samples16 = downsamplePcm48kTo16k(b.subarray(1));
+            session.micSamples = session.micSamples || [];
+            for (let i = 0; i < samples16.length; i++) session.micSamples.push(samples16[i]);
+            // Cap mic jitter buffer at ~250ms so mic never lags behind voice.
+            if (session.micSamples.length > 4000) {
+              session.micSamples.splice(0, session.micSamples.length - 4000);
+            }
+          }
+        } else {
+          const msg = JSON.parse(String(data || "{}"));
+          if (msg.type === "mute") session.micMuted = Boolean(msg.muted);
+        }
+      } catch { /* ignore malformed frame */ }
+    });
+    ws.on("close", () => { session.audioWsClients.delete(ws); });
+    ws.on("error", () => { session.audioWsClients.delete(ws); });
+  });
+});
 
 if (process.env.WA_SIDECAR_NO_LISTEN !== "1") {
   server.listen(PORT, "127.0.0.1", () => {

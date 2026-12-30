@@ -66,6 +66,14 @@ export function getTelegramDiagnostics() {
   };
 }
 
+export async function getTelegramSidecarWsTarget() {
+  await ensureSidecar();
+  return {
+    url: `${SIDECAR_BASE.replace(/^http/, "ws")}/internal/call-audio`,
+    headers: { "X-TG-Sidecar-Key": SIDECAR_KEY },
+  };
+}
+
 export function getTelegramBridgeState() {
   if (process.env.TELEGRAM_SIDECAR_URL) return "external";
   if (sidecarChild && sidecarChild.exitCode === null) {

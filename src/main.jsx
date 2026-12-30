@@ -19,6 +19,14 @@ if (typeof window !== "undefined" && window.inspiretechCompanion?.isDesktop) {
   document.documentElement.classList.add("itc-desktop-app");
 }
 
+// PWA service worker (production web only — enables iOS Home Screen web app install
+// and fast offline shell without ever caching API calls or stale index.html online).
+if (typeof window !== "undefined" && import.meta.env.PROD && "serviceWorker" in navigator && !isNativeApp()) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  });
+}
+
 function isCompanionApp() {
   return typeof window !== "undefined" && Boolean(window.inspiretechCompanion?.isDesktop);
 }

@@ -11,9 +11,11 @@ import {
 import WhatsAppWorkspace from "./WhatsAppWorkspace.jsx";
 import MessengerWorkspace from "./MessengerWorkspace.jsx";
 import ZangiWorkspace from "./ZangiWorkspace.jsx";
+import IosInstallCard from "./IosInstallCard.jsx";
 import SignalWorkspace from "./SignalWorkspace.jsx";
 import ZoomWorkspace from "./ZoomWorkspace.jsx";
 import { telegramApi } from "./telegram.js";
+import { CallAudioClient } from "./callAudioBridge.js";
 import "./telegramChat.css";
 import { LogoLockup } from "./Logo.jsx";
 import { WHATSAPP_NUMBER, WHATSAPP_DEFAULT_MESSAGE, WHATSAPP_TRIAL_PURCHASE_MESSAGE } from "./siteConfig.js";
@@ -576,6 +578,10 @@ export default function App() {
   const [telegramCode, setTelegramCode] = useState("");
   const [telegramConnected, setTelegramConnected] = useState(false);
   const [callAppError, setCallAppError] = useState("");
+  const [callMicMuted, setCallMicMuted] = useState(false);
+  const [callSpeakerMuted, setCallSpeakerMuted] = useState(false);
+  const [callAudioState, setCallAudioState] = useState({ status: "", message: "" });
+  const callAudioClientRef = useRef(null);
   const [telegramStatus, setTelegramStatus] = useState({ configured: false, connected: false, account: null });
   const [telegramContacts, setTelegramContacts] = useState([]);
   const [telegramBusy, setTelegramBusy] = useState(false);
@@ -3577,6 +3583,7 @@ export default function App() {
 
   const handleMobileMicEnabledChange = (enabled) => {
     setMobileMicEnabled(enabled);
+    setCallMicMuted(!enabled);
     try {
       window.localStorage.setItem("inspiretech_mobile_mic", enabled ? "1" : "0");
     } catch {
@@ -3898,7 +3905,7 @@ export default function App() {
 
     if (outputVideoRef.current) {
       outputVideoRef.current.srcObject = null;
-      outputVideoRef.current.muted = false;
+      outputVideoRef.current.muted = true;
     }
 
     const portraitLongSide = outputQuality === "360p" ? 640 : 960;
@@ -4147,6 +4154,103 @@ export default function App() {
     setMessengerCall((prev) => (prev?.transformState === "failed" ? { ...prev, transformState: "live", transformError: "" } : prev));
   }, [isRunning, outputStream]);
 
+  // === Real two-way call audio (mic -> recipient, recipient -> speaker) ===
+  const activeAudioCallKind = (whatsappCall && !["ended", "declined", "busy", "missed", "error"].includes(whatsappCall.status))
+    ? "whatsapp"
+    : (telegramCall && !["ended", "declined", "busy", "missed", "error"].includes(telegramCall.status))
+      ? "telegram"
+      : (messengerCall && !["ended", "declined", "busy", "missed", "error"].includes(messengerCall.status))
+        ? "messenger"
+        : "";
+
+  useEffect(() => {
+    if (!activeAudioCallKind || !accessToken) return undefined;
+    const session = new CallAudioClient({
+      app: activeAudioCallKind,
+      accessToken,
+      ledgerUrl: LEDGER_URL,
+      initialMicMuted: callMicMuted,
+      initialSpeakerMuted: callSpeakerMuted,
+      onStatus: (status, message) => setCallAudioState({ status, message }),
+    });
+    callAudioClientRef.current = session;
+    void session.start();
+    return () => {
+      session.stop();
+      if (callAudioClientRef.current === session) callAudioClientRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeAudioCallKind, accessToken]);
+
+  useEffect(() => {
+    callAudioClientRef.current?.setMicMuted(callMicMuted);
+  }, [callMicMuted]);
+
+  useEffect(() => {
+    callAudioClientRef.current?.setSpeakerMuted(callSpeakerMuted);
+  }, [callSpeakerMuted]);
+
+  // Keep native call output <video> muted — audio comes via CallAudioClient, not Vidu echo.
+  useEffect(() => {
+    if (!activeAudioCallKind) return;
+    const v = outputVideoRef.current;
+    if (v) v.muted = true;
+    if (outputCaptureVideoRef.current) outputCaptureVideoRef.current.muted = true;
+  }, [activeAudioCallKind, outputStream]);
+
+  const toggleCallMic = () => {
+    const next = !callMicMuted;
+    setCallMicMuted(next);
+    setMobileMicEnabled(!next);
+    callAudioClientRef.current?.resumeAudio();
+    callAudioClientRef.current?.setMicMuted(next);
+  };
+
+  const toggleCallSpeaker = () => {
+    const next = !callSpeakerMuted;
+    setCallSpeakerMuted(next);
+    callAudioClientRef.current?.setSpeakerMuted(next);
+    callAudioClientRef.current?.resumeAudio();
+  };
+
+  const renderCallAudioButtons = () => (
+    <div className="itc-call-audio-wrap">
+      <div className="itc-call-audio-row">
+        <button
+          type="button"
+          className={`itc-call-audio-btn${callMicMuted ? " is-muted" : ""}`}
+          onClick={toggleCallMic}
+          aria-label={callMicMuted ? "Unmute microphone" : "Mute microphone"}
+        >
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            {callMicMuted ? <><path d="m2 2 20 20" /><path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2" /><path d="M5 10v2a7 7 0 0 0 12 5" /><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33" /><path d="M9 9v3a3 3 0 0 0 5.12 2.12" /><path d="M12 19v3" /></> : <><rect x="9" y="2" width="6" height="12" rx="3" /><path d="M5 10a7 7 0 0 0 14 0" /><path d="M12 17v4" /></>}
+          </svg>
+          <span>{callMicMuted ? "Mic off" : "Mic on"}</span>
+        </button>
+        <button
+          type="button"
+          className={`itc-call-audio-btn${callSpeakerMuted ? " is-muted" : ""}`}
+          onClick={toggleCallSpeaker}
+          aria-label={callSpeakerMuted ? "Turn speaker on" : "Turn speaker off"}
+        >
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+            {callSpeakerMuted ? <><path d="m11 5-6 4H2v6h3l6 4V5z" /><path d="m23 9-6 6M17 9l6 6" /></> : <><path d="m11 5-6 4H2v6h3l6 4V5z" /><path d="M15.5 8.5a5 5 0 0 1 0 7M19 5a10 10 0 0 1 0 14" /></>}
+          </svg>
+          <span>{callSpeakerMuted ? "Speaker off" : "Speaker on"}</span>
+        </button>
+      </div>
+      {callAudioState.message && (callAudioState.status === "connecting" || callAudioState.status === "mic_error" || callAudioState.status === "error" || callAudioState.status === "need_unlock") && (
+        callAudioState.status === "need_unlock" ? (
+          <button type="button" className="itc-call-audio-note is-warn is-tappable" onClick={() => callAudioClientRef.current?.resumeAudio()}>
+            {callAudioState.message}
+          </button>
+        ) : (
+          <div className={`itc-call-audio-note${callAudioState.status !== "connecting" ? " is-warn" : ""}`}>{callAudioState.message}</div>
+        )
+      )}
+    </div>
+  );
+
   const startTelegramCall = async () => {
     const contact = selectedTelegramContact;
     if (!contact?.id) { setCallAppError("Pick a chat first."); return; }
@@ -4159,6 +4263,9 @@ export default function App() {
       if (telegramCall) await endTelegramCall();
     } catch { /* ignore */ }
     suppressMobileTheaterRef.current = true;
+    setCallMicMuted(!mobileMicEnabled);
+    setCallSpeakerMuted(false);
+    setCallAudioState({ status: "connecting", message: "Connecting call audio..." });
     setTelegramCall({ contact, status: "starting", statusText: "Starting live transformation...", minimized: false, transformState: "starting", transformError: "" });
     const transformTask = runCallTransformationSafe(setTelegramCall);
     try {
@@ -4421,6 +4528,9 @@ export default function App() {
       if (whatsappCall) await endWhatsappCall();
     } catch { /* ignore */ }
     suppressMobileTheaterRef.current = true;
+    setCallMicMuted(!mobileMicEnabled);
+    setCallSpeakerMuted(false);
+    setCallAudioState({ status: "connecting", message: "Connecting call audio..." });
     setWhatsappCall({ contact, status: "starting", statusText: "Starting live transformation...", transformState: "starting", transformError: "" });
     const transformTask = runCallTransformationSafe(setWhatsappCall);
     try {
@@ -4723,6 +4833,9 @@ export default function App() {
       if (messengerCall) await endMessengerCall();
     } catch { /* ignore */ }
     suppressMobileTheaterRef.current = true;
+    setCallMicMuted(!mobileMicEnabled);
+    setCallSpeakerMuted(false);
+    setCallAudioState({ status: "connecting", message: "Connecting call audio..." });
     setMessengerCall({ contact, status: "starting", statusText: "Opening Messenger & placing call...", transformState: "starting", transformError: "" });
     const transformTask = runCallTransformationSafe(setMessengerCall);
     try {
@@ -5898,6 +6011,7 @@ export default function App() {
         <main className="itc-mobile-workspace">
           {mobileWorkspace === "dashboard" && (
             <div className="itc-mobile-dashboard">
+              <IosInstallCard />
               <div className="itc-workspace-head">
                 <div>
                   <span className="itc-workspace-eyebrow">Mobile Studio</span>
@@ -6762,7 +6876,7 @@ export default function App() {
                 </div>
               )}
               <div style={styles.fixedOutputContainer} className={`itc-fixed-output${isRunning ? " itc-live" : ""}${sceneTransitionActive ? " itc-scene-transitioning" : ""}`}>
-                <video ref={outputVideoRef} autoPlay playsInline style={styles.outputVideo} className="itc-output-video" />
+                <video ref={outputVideoRef} autoPlay playsInline muted style={styles.outputVideo} className="itc-output-video" />
                 {isRunning && referenceHoldVisible && (
                   <div className="itc-output-ref-hold">
                     {imagePreview && (
@@ -7010,6 +7124,7 @@ export default function App() {
               <button type="button" onClick={() => retryCallLiveTransform("telegram")}>Retry live video</button>
             </div>
           )}
+          {renderCallAudioButtons()}
           <button type="button" className="itc-btn itc-btn-stop itc-tg-call-end" onClick={() => void endTelegramCall()}>
             {["ended", "declined", "busy", "missed", "error"].includes(telegramCall.status) ? "Close" : "End call"}
           </button>
@@ -7054,6 +7169,7 @@ export default function App() {
             </div>
           )}
           {callAppError && <div className="itc-call-share-error" style={{ marginBottom: 8 }}>{callAppError}</div>}
+          {renderCallAudioButtons()}
           <button type="button" className="itc-btn itc-btn-stop itc-tg-call-end" onClick={() => void endWhatsappCall()}>
             {["ended", "declined", "busy", "missed", "error"].includes(whatsappCall.status) ? "Close" : "End call"}
           </button>
@@ -7098,6 +7214,7 @@ export default function App() {
             </div>
           )}
           {callAppError && <div className="itc-call-share-error" style={{ marginBottom: 8 }}>{callAppError}</div>}
+          {renderCallAudioButtons()}
           <button type="button" className="itc-btn itc-btn-stop itc-tg-call-end" onClick={() => void endMessengerCall()}>
             {["ended", "declined", "busy", "missed", "error"].includes(messengerCall.status) ? "Close" : "End call"}
           </button>

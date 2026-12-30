@@ -27,6 +27,7 @@ import { createCallRoomManager } from "./callRooms.js";
 import { registerTelegramRoutes, getTelegramDiagnostics } from "./telegramBridge.js";
 import { registerWhatsAppRoutes, getWhatsAppDiagnostics } from "./whatsappBridge.js";
 import { registerMessengerRoutes, getMessengerDiagnostics } from "./messengerBridge.js";
+import { createCallAudioBridge } from "./callAudioBridge.js";
 import { registerSignalRoutes, getSignalDiagnostics } from "./signalBridge.js";
 import { registerZoomRoutes } from "./zoomBridge.js";
 
@@ -1880,8 +1881,15 @@ function safeViduJson(text) {
   }
 }
 
+const callAudioBridge = createCallAudioBridge({
+  getUser,
+  normalizeAccessToken,
+  isPlatformRevoked,
+});
+
 function handleViduUpgrade(request, socket, head) {
   if (callRooms.handleUpgrade(request, socket, head)) return;
+  if (callAudioBridge.handleUpgrade(request, socket, head)) return;
   let url;
   try {
     url = new URL(request.url, "http://localhost");

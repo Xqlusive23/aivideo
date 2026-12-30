@@ -41,6 +41,14 @@ function sanitize(s) {
     .slice(0, 300);
 }
 
+export async function getMessengerSidecarWsTarget() {
+  await ensureSidecar();
+  return {
+    url: `${SIDECAR_BASE.replace(/^http/, "ws")}/internal/call-audio`,
+    headers: { "X-Msn-Sidecar-Key": SIDECAR_KEY },
+  };
+}
+
 export function getMessengerBridgeState() {
   if (process.env.MSN_SIDECAR_URL) return lastHealthOkAt ? "external" : "starting";
   if (sidecarChild && sidecarChild.exitCode === null) {

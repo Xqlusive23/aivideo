@@ -2573,3 +2573,48 @@
   cursor: pointer;
   font-family: inherit;
 }
+
+/* Call screen two-way audio controls (Mic + Speaker toggles) */
+.itc-call-audio-wrap {
+  margin: 0 0 10px;
+}
+
+.itc-call-audio-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.itc-call-audio-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 11px 12px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  background: rgba(30, 36, 48, 0.9);
+  color: #f8fafc;
+  font-size: 13.5px;
+  font-weight: 700;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.itc-call-audio-btn.is-muted {
+  background: rgba(239, 68, 68, 0.24);
+  border-color: rgba(248, 113, 113, 0.6);
+  color: #fecaca;
+}
+
+.itc-call-audio-note {
+  margin-top: 8px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: rgba(226, 232, 240, 0.82);
+  text-align: center;
+}
+
+.itc-call-audio-note.is-warn {
+  color: #fcd34d;
+}

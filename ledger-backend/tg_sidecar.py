@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import collections
 import hashlib
 import ipaddress
 import json
@@ -247,6 +248,12 @@ class UserSession:
         self.remote_jpeg = b""
         self._last_remote_convert = 0.0
         self._last_remote_poll = 0.0
+        self.mic_ws_clients = set()
+        self.mic_queue = collections.deque()
+        self.mic_in_buf = bytearray()
+        self.mic_muted = False
+        self.mic_pump_task = None
+        self.remote_pcm_buf = bytearray()
 
     async def ensure_client(self):
         async with self.lock:
@@ -276,10 +283,15 @@ class UserSession:
                     if self.call_state.get("chatId") == str(update.chat_id) and self.call_state.get("status") in ("ringing", "active"):
                         self.call_state.update(status="ended", updatedAt=now_ms())
                         self.remote_jpeg = b""
+                        await self.stop_mic_audio()
 
                 @self.calls.on_update(fl.stream_frame(devices=Device.CAMERA | Device.SCREEN))
                 async def _on_remote_video(_, update):
                     await self.handle_remote_frames(update)
+
+                @self.calls.on_update(fl.stream_frame(directions=Direction.INCOMING))
+                async def _on_remote_audio(_, update):
+                    await self.handle_remote_audio_frames(update)
             if not self.calls_started:
                 await self.calls.start()
                 self.calls_started = True
@@ -428,6 +440,89 @@ class UserSession:
         except Exception:
             pass
 
+    async def handle_remote_audio_frames(self, update):
+        try:
+            if getattr(update, "direction", None) != Direction.INCOMING:
+                return
+            dev = getattr(update, "device", None)
+            if dev is not None and ((dev & Device.CAMERA) or (dev & Device.SCREEN)):
+                return
+            if self.call_state.get("status") not in ("active", "ringing"):
+                return
+            if not self.mic_ws_clients:
+                return
+            frames = getattr(update, "frames", None) or []
+            for f in frames:
+                data = bytes(getattr(f, "frame", b"") or b"")
+                if data:
+                    self.remote_pcm_buf.extend(data)
+            chunk_size = 1920  # 20ms at 48 kHz mono s16le
+            while len(self.remote_pcm_buf) >= chunk_size and self.mic_ws_clients:
+                block = bytes(self.remote_pcm_buf[:chunk_size])
+                del self.remote_pcm_buf[:chunk_size]
+                payload = b"\x02" + block
+                dead = []
+                for ws in list(self.mic_ws_clients):
+                    try:
+                        await ws.send_bytes(payload)
+                    except Exception:
+                        dead.append(ws)
+                for w in dead:
+                    self.mic_ws_clients.discard(w)
+            if len(self.remote_pcm_buf) > 96000:
+                del self.remote_pcm_buf[:len(self.remote_pcm_buf) - 96000]
+        except Exception:
+            pass
+
+    async def _mic_pump_loop(self, chat_id_int, calls):
+        # Push 10ms frames (960 bytes @ 48kHz mono s16le) at exact real-time cadence via
+        # PyTgCalls EXTERNAL microphone so recipient hears real voice, not silence.
+        silence10 = b"\x00" * 960
+        next_tick = time.monotonic()
+        try:
+            while self.call_state.get("status") in ("ringing", "active"):
+                for _ in range(2):
+                    if self.mic_muted or not self.mic_queue:
+                        frame = silence10
+                    else:
+                        frame = self.mic_queue.popleft()
+                        if len(frame) < 960:
+                            frame = frame + b"\x00" * (960 - len(frame))
+                    try:
+                        await calls.send_frame(chat_id_int, Device.MICROPHONE, frame)
+                    except Exception:
+                        pass
+                next_tick += 0.02
+                now = time.monotonic()
+                if now - next_tick > 0.1:
+                    next_tick = now
+                delay = next_tick - now
+                if delay > 0:
+                    await asyncio.sleep(delay)
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            log.warning("mic pump stopped: %s", e)
+
+    async def stop_mic_audio(self):
+        task = self.mic_pump_task
+        self.mic_pump_task = None
+        if task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except BaseException:
+                pass
+        self.mic_queue.clear()
+        self.mic_in_buf.clear()
+        self.remote_pcm_buf.clear()
+        for ws in list(self.mic_ws_clients):
+            try:
+                await ws.close()
+            except Exception:
+                pass
+        self.mic_ws_clients.clear()
+
     async def _run_call(self, chat_id_int, stream, peer_chat_id):
         self.call_state = {"status": "ringing", "chatId": str(peer_chat_id), "error": "", "reason": "play_started", "updatedAt": now_ms()}
         try:
@@ -435,12 +530,14 @@ class UserSession:
             await calls.play(chat_id_int, stream, CallConfig(timeout=60))
             if self.call_state.get("status") not in ("ended",):
                 self.call_state.update(status="active", error="", reason="play_returned", updatedAt=now_ms())
+                if self.mic_pump_task is None or self.mic_pump_task.done():
+                    self.mic_pump_task = asyncio.create_task(self._mic_pump_loop(chat_id_int, calls))
                 try:
-                    rec = RecordStream(camera=True)
+                    rec = RecordStream(audio=True, camera=True, audio_parameters=AudioParameters(48000, 1))
                     media_desc = await StreamParams.get_record_params(rec)
                     await calls._binding.set_stream_sources(chat_id_int, StreamMode.PLAYBACK, media_desc)
                 except Exception as se:
-                    log.warning("Incoming video sink setup failed: %s", se)
+                    log.warning("Incoming audio/video sink setup failed: %s", se)
         except asyncio.CancelledError:
             self.call_state.update(status="ended", reason="task_cancelled", updatedAt=now_ms())
         except CallBusy:
@@ -494,12 +591,10 @@ class UserSession:
             "-f", "rawvideo", "-pix_fmt", "yuv420p", "-r", "15",
             "pipe:1",
         ])
-        audio_cmd = list_to_cmd([
-            "ffmpeg", "-v", "quiet", "-re", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
-            "-f", "s16le", "-ac", "1", "-ar", "48000", "pipe:1",
-        ])
+        # Real microphone audio via MediaSource.EXTERNAL + send_frame (fed by mic WS pump),
+        # instead of silent anullsrc. Video shell command unchanged.
         stream = Stream(
-            microphone=AudioStream(MediaSource.SHELL, audio_cmd, ap),
+            microphone=AudioStream(MediaSource.EXTERNAL, "", ap),
             camera=VideoStream(MediaSource.SHELL, video_cmd, vp),
         )
         self.call_task = asyncio.create_task(self._run_call(chat_id_int, stream, chat_id))
@@ -525,6 +620,7 @@ class UserSession:
                 await task
             except BaseException:
                 pass
+        await self.stop_mic_audio()
         await self.close_frame_clients()
         self.remote_jpeg = b""
         return {"ok": True, "status": "ended"}
@@ -569,6 +665,40 @@ async def body_json(request):
 
 async def handle_health(request):
     return web.json_response({"ok": True})
+
+
+async def handle_call_audio_ws(request):
+    token = request["user_token"]
+    s = await get_session(token)
+    ws = web.WebSocketResponse(max_msg_size=65536, heartbeat=20)
+    await ws.prepare(request)
+    s.mic_ws_clients.add(ws)
+    try:
+        await ws.send_str(json.dumps({"type": "ready", "app": "telegram"}))
+        async for msg in ws:
+            if msg.type == web.WSMsgType.BINARY:
+                data = bytes(msg.data or b"")
+                if len(data) > 1 and data[0] == 0x01:
+                    s.mic_in_buf.extend(data[1:])
+                    while len(s.mic_in_buf) >= 960:
+                        frame = bytes(s.mic_in_buf[:960])
+                        del s.mic_in_buf[:960]
+                        s.mic_queue.append(frame)
+                    # Cap mic queue at ~200ms so mic never lags behind speech.
+                    while len(s.mic_queue) > 20:
+                        s.mic_queue.popleft()
+            elif msg.type == web.WSMsgType.TEXT:
+                try:
+                    body = json.loads(msg.data)
+                    if body.get("type") == "mute":
+                        s.mic_muted = bool(body.get("muted"))
+                except Exception:
+                    pass
+            elif msg.type in (web.WSMsgType.CLOSE, web.WSMsgType.ERROR):
+                break
+    finally:
+        s.mic_ws_clients.discard(ws)
+    return ws
 
 
 async def handle_status(request):
@@ -798,7 +928,15 @@ async def handle_remote_frame(request):
 
 async def handle_call_status(request):
     s = await get_session(request["user_token"])
-    return web.json_response({"ok": True, "call": s.call_state})
+    return web.json_response({
+        "ok": True,
+        "call": s.call_state,
+        "audio": {
+            "wsClients": len(s.mic_ws_clients),
+            "micQueueFrames": len(s.mic_queue),
+            "micMuted": bool(s.mic_muted),
+        },
+    })
 
 
 def build_app():
@@ -817,6 +955,7 @@ def build_app():
     app.router.add_post("/internal/call/end", handle_call_end)
     app.router.add_get("/internal/call/status", handle_call_status)
     app.router.add_get("/internal/remote-frame", handle_remote_frame)
+    app.router.add_get("/internal/call-audio", handle_call_audio_ws)
 
     async def on_shutdown(app):
         for s in list(sessions.values()):

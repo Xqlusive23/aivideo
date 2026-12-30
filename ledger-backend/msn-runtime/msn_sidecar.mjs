@@ -26,6 +26,7 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { chromium } from "playwright";
+import { WebSocketServer, WebSocket } from "ws";
 
 const PORT = Number(process.env.MSN_SIDECAR_PORT || 3005);
 const SIDECAR_KEY = process.env.MSN_SIDECAR_KEY || "";
@@ -323,6 +324,105 @@ export function pageInitScript({ cleanUa, feedUrl }) {
       try { silent.start(); } catch { /* ignore */ }
       actx.resume?.().catch(() => {});
       audioTrack = dest.stream.getAudioTracks()[0] || null;
+      window.__msnAudioDest = dest;
+
+      // Two-way call audio: mic PCM pushed from our bridge arrives as 48kHz mono s16le
+      // and is scheduled into `dest` (the MediaStreamDestination whose track Meta's
+      // WebRTC stack captures as our microphone). No silent constant source needed.
+      window.__msnMicSamples = [];
+      window.__msnMicMuted = false;
+      window.__msnCallAudioActive = false;
+      window.__msnMicNextT = 0;
+      window.__msnPushMicB64 = (b64) => {
+        try {
+          const bin = atob(b64);
+          const arr = window.__msnMicSamples;
+          for (let i = 0, j = 0; j + 1 < bin.length; i++, j += 2) {
+            const v = (bin.charCodeAt(j) | (bin.charCodeAt(j + 1) << 8)) << 16 >> 16;
+            arr.push(v);
+          }
+          if (arr.length > 9600) arr.splice(0, arr.length - 9600);
+          actx.resume?.().catch(() => {});
+        } catch { /* ignore */ }
+      };
+      setInterval(() => {
+        try {
+          const arr = window.__msnMicSamples;
+          if (window.__msnMicMuted) { if (arr.length) arr.length = 0; return; }
+          if (arr.length < 960) return;
+          actx.resume?.().catch(() => {});
+          const buf = actx.createBuffer(1, 960, 48000);
+          const ch = buf.getChannelData(0);
+          for (let i = 0; i < 960; i++) ch[i] = arr[i] / 32768;
+          arr.splice(0, 960);
+          const src = actx.createBufferSource();
+          src.buffer = buf;
+          src.connect(window.__msnAudioDest);
+          const now = actx.currentTime;
+          if (window.__msnMicNextT < now + 0.02 || window.__msnMicNextT > now + 0.25) window.__msnMicNextT = now + 0.03;
+          src.start(window.__msnMicNextT);
+          window.__msnMicNextT += 0.02;
+        } catch { /* ignore */ }
+      }, 20);
+
+      // Remote recipient audio tap: attach a Web Audio tap to any non-local <audio>/<video>
+      // srcObject carrying recipient audio tracks, converting to 48kHz mono s16le and
+      // forwarding to Node via exposed binding (never echoing our own mic track back).
+      let tapCtx = null;
+      setInterval(() => {
+        if (!window.__msnCallAudioActive) return;
+        try {
+          for (const el of document.querySelectorAll("audio, video")) {
+            if (el.__msnRemoteTapped || !el.srcObject || !el.srcObject.getAudioTracks) continue;
+            const tracks = el.srcObject.getAudioTracks();
+            if (!tracks.length || tracks.some((t) => t === audioTrack || t.label === "InspireTech Microphone")) continue;
+            el.__msnRemoteTapped = true;
+            try {
+              if (!tapCtx) tapCtx = new AC();
+              tapCtx.resume?.().catch(() => {});
+              const tsrc = tapCtx.createMediaStreamSource(el.srcObject);
+              const proc = tapCtx.createScriptProcessor(1024, 1, 1);
+              const gain = tapCtx.createGain();
+              gain.gain.value = 0;
+              let acc = [];
+              proc.onaudioprocess = (ev) => {
+                if (!window.__msnCallAudioActive) return;
+                try {
+                  const inp = ev.inputBuffer.getChannelData(0);
+                  const ratio = (tapCtx.sampleRate || 48000) / 48000;
+                  const outN = Math.floor(inp.length / ratio);
+                  for (let k = 0; k < outN; k++) {
+                    const idx = k * ratio;
+                    const i0 = Math.floor(idx);
+                    const frac = idx - i0;
+                    const a = inp[i0] || 0;
+                    const b = i0 + 1 < inp.length ? inp[i0 + 1] : a;
+                    const f = a + (b - a) * frac;
+                    acc.push(Math.max(-32768, Math.min(32767, Math.round(f * 32767))));
+                  }
+                  while (acc.length >= 960) {
+                    const slice = acc.slice(0, 960);
+                    acc = acc.slice(960);
+                    const bytes = new Uint8Array(1920);
+                    for (let q = 0; q < 960; q++) {
+                      const v = slice[q];
+                      bytes[q * 2] = v & 0xff;
+                      bytes[q * 2 + 1] = (v >> 8) & 0xff;
+                    }
+                    let bin = "";
+                    for (let q = 0; q < 1920; q++) bin += String.fromCharCode(bytes[q]);
+                    if (typeof window.__msnSendRemoteB64 === "function") window.__msnSendRemoteB64(btoa(bin));
+                  }
+                } catch { /* ignore */ }
+              };
+              tsrc.connect(proc);
+              proc.connect(gain);
+              gain.connect(tapCtx.destination);
+              window.__msnRemoteTaps = (window.__msnRemoteTaps || 0) + 1;
+            } catch { /* ignore */ }
+          }
+        } catch { /* ignore */ }
+      }, 1000);
     }
   } catch { /* ignore */ }
   if (audioTrack) {
@@ -529,6 +629,18 @@ async function ensureBrowser(session) {
     };
 
     await context.addInitScript(pageInitScript, { cleanUa, feedUrl });
+  await context.exposeBinding("__msnSendRemoteB64", (_source, b64) => {
+    try {
+      const pcm = Buffer.from(String(b64 || ""), "base64");
+      if (!pcm.length) return;
+      const msg = Buffer.concat([Buffer.from([0x02]), pcm]);
+      for (const ws of session.audioWsClients || []) {
+        if (ws.readyState === WebSocket.OPEN) {
+          try { ws.send(msg); } catch { /* ignore */ }
+        }
+      }
+    } catch { /* ignore */ }
+  });
     // Also apply to any already-open pages before their next navigation.
     for (const p of context.pages()) await applyCleanUaToPage(session, p);
 
@@ -931,7 +1043,11 @@ async function startNativeCall(session, { threadId, contactName }) {
 
   // Turn on character canvas feeder BEFORE clicking call so getUserMedia
   // immediately returns a canvas stream that is already drawing frames.
-  await session.page.evaluate(() => { window.__msnFeedActive = true; }).catch(() => {});
+  await session.page.evaluate(() => {
+    window.__msnFeedActive = true;
+    window.__msnCallAudioActive = true;
+    window.__msnAudioCtx?.resume?.();
+  }).catch(() => {});
 
   const callSelectors = [
     '[aria-label="Start video call" i]',
@@ -1083,6 +1199,10 @@ async function getRemoteJpeg(session) {
 }
 
 async function endNativeCall(session, reason = "user_end") {
+  session.micPcmPending = Buffer.alloc(0);
+  if (session.page && !session.page.isClosed()) {
+    await session.page.evaluate(() => { window.__msnCallAudioActive = false; }).catch(() => {});
+  }
   const wasLive = isCallLive(session);
   if (session.page && !session.page.isClosed()) {
     if (wasLive) {
@@ -1092,7 +1212,7 @@ async function endNativeCall(session, reason = "user_end") {
         'div[role="button"][aria-label="End" i]',
       ], 2500).catch(() => "");
     }
-    await session.page.evaluate(() => { window.__msnFeedActive = false; }).catch(() => {});
+    await session.page.evaluate(() => { window.__msnFeedActive = false; window.__msnCallAudioActive = false; }).catch(() => {});
   }
   session.callState = {
     ...session.callState,
@@ -1553,6 +1673,85 @@ async function parentWatchdog() {
   }, 5000);
 }
 
+// Two-way call audio WebSocket on loopback (proxied by Express callAudioBridge).
+const audioWss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+
+server.on("upgrade", (req, socket, head) => {
+  let url;
+  try { url = new URL(req.url || "/", "http://127.0.0.1"); } catch { socket.destroy(); return; }
+  if (url.pathname !== "/internal/call-audio") { socket.destroy(); return; }
+  if (!safeEqual(req.headers["x-msn-sidecar-key"], SIDECAR_KEY) || !SIDECAR_KEY) {
+    socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+    socket.destroy();
+    return;
+  }
+  const token = String(req.headers["x-user-token"] || "");
+  if (!token) { socket.destroy(); return; }
+
+  audioWss.handleUpgrade(req, socket, head, (ws) => {
+    const session = getSession(token);
+    session.audioWsClients = session.audioWsClients || new Set();
+    session.micPcmPending = session.micPcmPending || Buffer.alloc(0);
+    session.audioWsClients.add(ws);
+
+    const setAudioFlag = () => {
+      const active = isCallLive(session) || session.audioWsClients.size > 0;
+      if (session.page && !session.page.isClosed()) {
+        void session.page.evaluate((flag) => { window.__msnCallAudioActive = flag; }, active).catch(() => {});
+      }
+    };
+    setAudioFlag();
+
+    if (!session.micFlushTimer) {
+      session.micFlushTimer = setInterval(() => {
+        try {
+          if (!session.micPcmPending || !session.micPcmPending.length) return;
+          if (!session.page || session.page.isClosed()) return;
+          const buf = session.micPcmPending;
+          session.micPcmPending = Buffer.alloc(0);
+          const b64 = buf.toString("base64");
+          void session.page.evaluate((s) => { window.__msnPushMicB64?.(s); }, b64).catch(() => {});
+        } catch { /* ignore */ }
+      }, 35);
+      session.micFlushTimer.unref?.();
+    }
+
+    try { ws.send(JSON.stringify({ type: "ready", app: "messenger" })); } catch { /* ignore */ }
+
+    ws.on("message", (data, isBinary) => {
+      try {
+        if (isBinary) {
+          const b = Buffer.isBuffer(data) ? data : Buffer.from(data);
+          if (b.length > 1 && b[0] === 0x01) {
+            const next = Buffer.concat([session.micPcmPending || Buffer.alloc(0), b.subarray(1)]);
+            // Cap at ~500ms of 48kHz s16le PCM to bound latency.
+            session.micPcmPending = next.length > 48000 ? next.subarray(next.length - 48000) : next;
+          }
+        } else {
+          const msg = JSON.parse(String(data || "{}"));
+          if (msg.type === "mute") {
+            const m = Boolean(msg.muted);
+            if (session.page && !session.page.isClosed()) {
+              void session.page.evaluate((v) => { window.__msnMicMuted = v; }, m).catch(() => {});
+            }
+          }
+        }
+      } catch { /* ignore */ }
+    });
+
+    const onClose = () => {
+      session.audioWsClients.delete(ws);
+      if (!session.audioWsClients.size) {
+        if (session.micFlushTimer) { clearInterval(session.micFlushTimer); session.micFlushTimer = null; }
+        session.micPcmPending = Buffer.alloc(0);
+      }
+      setAudioFlag();
+    };
+    ws.on("close", onClose);
+    ws.on("error", onClose);
+  });
+});
+
 if (process.env.MSN_SIDECAR_NO_LISTEN !== "1") {
   server.listen(PORT, "127.0.0.1", () => {
     log(`Messenger sidecar listening on 127.0.0.1:${PORT} (max ${MAX_SESSIONS} browsers, profiles in ${PROFILES_DIR})`);
@@ -1580,4 +1779,5 @@ export {
   getRemoteJpeg,
   endNativeCall,
   logoutSession,
+  server,
 };
