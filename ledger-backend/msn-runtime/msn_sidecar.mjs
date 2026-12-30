@@ -726,7 +726,7 @@ async function inspectCallUi(session) {
       const r = el.getBoundingClientRect();
       return r.width > 20 && r.height > 20 && el.getClientRects().length > 0;
     };
-    const endCandidates = Array.from(document.querySelectorAll('[aria-label*="end call" i], [aria-label="End call" i], [aria-label="End" i]'));
+    const endCandidates = Array.from(document.querySelectorAll('[aria-label*="end call" i], [aria-label*="hang up" i], [aria-label="End call" i], [aria-label="End" i]'));
     const hasEndButton = endCandidates.some(vis);
 
     let remoteVideos = 0;
@@ -1011,8 +1011,9 @@ async function getCallStatus(session) {
       } else {
         session.missedCallUiPolls += 1;
         const ageMs = Date.now() - session.callState.startedAt;
-        // End when call UI disappears after being seen, or never appears after 75s.
-        if ((session.sawCallUi && session.missedCallUiPolls >= 3) || (!session.sawCallUi && ageMs > 75000)) {
+        // Generous grace (~9s consecutive misses after seeing UI, 90s if never seen)
+        // so React re-mounts or temporary remote video stalls never report a false drop.
+        if ((session.sawCallUi && session.missedCallUiPolls >= 6) || (!session.sawCallUi && ageMs > 90000)) {
           session.callState.status = "ended";
           session.callState.reason = "call_window_closed";
           if (session.page && !session.page.isClosed()) {

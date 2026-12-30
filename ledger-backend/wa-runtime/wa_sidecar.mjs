@@ -13,10 +13,11 @@ import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
-import makeWASocket, { useMultiFileAuthState, DisconnectReason } from "baileys";
+import makeWASocket, { useMultiFileAuthState, DisconnectReason, Browsers } from "baileys";
 import QRCode from "qrcode";
 import {
   createCallManager,
+  createNodeDatachannelDialer,
   createVideoPlayer,
   createVideoResource,
   createAudioPlayer,
@@ -44,6 +45,61 @@ function nowMs() {
 
 function log(...args) {
   console.log(`[${new Date().toISOString()}] [wa-sidecar]`, ...args);
+}
+
+// Wrap a JPEG buffer in MIME multipart (mpjpeg) framing. Plain image2pipe on stdin
+// waits for EOF instead of emitting per-frame packets — mpjpeg with Content-Length
+// boundaries streams continuously without blocking.
+const MP_BOUNDARY = "inspireboundary";
+function mpjpegWrap(jpg) {
+  return Buffer.concat([
+    Buffer.from(`--${MP_BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: ${jpg.length}\r\n\r\n`),
+    jpg,
+    Buffer.from("\r\n"),
+  ]);
+}
+
+function cleanLogText(s, maxLen = 160) {
+  return String(s || "")
+    .replace(/@[a-z0-9.]+/gi, "@<jid>")
+    .replace(/\b\d{5,}\b/g, "<n>")
+    .slice(0, maxLen);
+}
+
+function pushVoipLog(session, level, target, msg) {
+  if (!session?.voipLogs) return;
+  const entry = `${level.toUpperCase()}${target ? ` [${cleanLogText(target, 50)}]` : ""} ${cleanLogText(msg)}`;
+  session.voipLogs.push(entry);
+  if (session.voipLogs.length > 60) session.voipLogs.shift();
+  if (level === "warn" || level === "error") {
+    console.log(`[wa-voip:${level}]`, entry);
+  }
+}
+
+// Pino-compatible logger for Baileys + baileys-voip engine logs. Level "info" lets
+// CallManager forward engine info/warn/error records so we can diagnose call/media
+// drops, while keeping noisy debug/trace off and suppressing non-error console spam.
+function makeSessionLogger(session) {
+  const emit = (level) => (objOrMsg, maybeMsg) => {
+    const msg = typeof objOrMsg === "string" ? objOrMsg : (maybeMsg || objOrMsg?.msg || "");
+    const target = typeof objOrMsg === "object" && objOrMsg && objOrMsg.target ? String(objOrMsg.target) : "";
+    const s = String(msg || "");
+    // Only keep call/media/relay/engine/socket lines in the ring (never chat contents).
+    if (target || level === "warn" || level === "error" || /call|voip|relay|ice|dtls|srtp|media|connection|socket|closed|timeout/i.test(s)) {
+      pushVoipLog(session, level, target, s);
+    }
+  };
+  const logger = {
+    level: "info",
+    trace: () => {},
+    debug: () => {},
+    info: emit("info"),
+    warn: emit("warn"),
+    error: emit("error"),
+    fatal: emit("error"),
+    child: () => logger,
+  };
+  return logger;
 }
 
 function json(res, status, obj) {
@@ -177,6 +233,7 @@ function clearCallPumps(session) {
 async function endCall(session, reason = "user_end", explicitStatus = null) {
   const call = session.currentCall;
   session.currentCall = null;
+  session.currentCallLocalEnd = true;
   if (call) {
     try { await call.hangup(); } catch {}
   }
@@ -188,8 +245,11 @@ async function endCall(session, reason = "user_end", explicitStatus = null) {
     chatId: session.callState?.chatId || "",
     error: status === "error" ? session.callState?.error || "" : "",
     reason,
+    by: "local",
+    message: status === "error" ? (session.callState?.error || "Call failed") : "Call ended",
     updatedAt: nowMs(),
   };
+  session.lastCallEnd = { status, reason, by: "local", message: session.callState.message, mediaError: session.mediaError || "", at: session.callState.updatedAt };
   return { ok: true, status };
 }
 
@@ -209,28 +269,40 @@ async function startCall(session, chatId) {
   }
 
   const callManager = session.getCallManager();
-  session.latestJpeg = await getBlankJpeg();
+  try {
+    session.latestJpeg = await getBlankJpeg();
+  } catch (e) {
+    log("blank JPEG generation failed, using embedded fallback:", e?.message || e);
+    // Valid minimal JPEG fallback (ffmpeg scales it to 540x960 via scale/pad filter).
+    session.latestJpeg = Buffer.from("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////2wBDAf//////////////////////////////////////////////////////////////////////////////////////wAARCAABAAEDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAf/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIQAxAAAAF//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABBQJ//8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAgBAwEBPwF//8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAgBAgEBPwF//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQAGPwJ//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPyF//9oADAMBAAIAAwAAABAf/8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAgBAwEBPxB//8QAFBEBAAAAAAAAAAAAAAAAAAAAAP/aAAgBAgEBPxB//8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxB//9k=", "base64");
+  }
   session.remoteJpeg = Buffer.alloc(0);
-  session.callState = { status: "ringing", chatId: jid, error: "", reason: "offering", updatedAt: nowMs() };
+  session.currentCallLocalEnd = false;
+  session.callState = { status: "ringing", chatId: jid, error: "", reason: "offering", message: "Ringing on WhatsApp...", updatedAt: nowMs() };
 
   let call;
   try {
-    call = await callManager.place(jid, { video: true, fps: 15 });
+    call = await callManager.place(jid, { video: true, fps: 12 });
   } catch (e) {
     session.callState = { status: "error", chatId: jid, error: e?.message || String(e), reason: "place_error", updatedAt: nowMs() };
     throw e;
   }
   session.currentCall = call;
 
-  // Video pump: latest JPEG frames -> MJPEG ffmpeg resource -> H.264 player.
+  // Video pump: latest JPEG frames wrapped as mpjpeg MIME stream -> FFmpeg decode
+  // -> libx264 Constrained Baseline H.264 player (supports on-demand IDR keyframes).
+  session.framesReceived = 0;
+  session.hasLiveFrame = false;
+  session.mediaError = "";
+
   const jpegReadable = new Readable({ read() {} });
-  jpegReadable.push(session.latestJpeg);
+  if (session.latestJpeg && session.latestJpeg.length) jpegReadable.push(mpjpegWrap(session.latestJpeg));
   const jpegTimer = setInterval(() => {
     if (!session.latestJpeg || jpegReadable.destroyed) return;
-    if (jpegReadable.readableLength < 200 * 1024) {
-      jpegReadable.push(session.latestJpeg);
+    if (jpegReadable.readableLength < 400 * 1024) {
+      jpegReadable.push(mpjpegWrap(session.latestJpeg));
     }
-  }, 66);
+  }, 83); // ~12 fps matches resource fps so input never starves or bloats
 
   // Audio: steady 16 kHz mono s16le silence (60ms = 960 samples = 1920 bytes).
   const audioReadable = new Readable({ read() {} });
@@ -244,14 +316,24 @@ async function startCall(session, chatId) {
   const videoPlayer = createVideoPlayer({ behaviors: { noSubscriber: "play" } });
   const audioPlayer = createAudioPlayer({ behaviors: { noSubscriber: "play" } });
 
+  // Never leave VideoPlayer/AudioPlayer without error listeners: encoder errors would
+  // otherwise silently stop the player with no trace of why recipient sees no video.
+  videoPlayer.on("error", (err) => {
+    session.mediaError = `Video encoder stopped: ${cleanLogText(err?.message || err, 160)}`;
+    log("videoPlayer error:", session.mediaError);
+  });
+  audioPlayer.on("error", (err) => {
+    log("audioPlayer error:", cleanLogText(err?.message || err, 140));
+  });
+
   try {
     call.subscribe(videoPlayer);
     videoPlayer.play(createVideoResource(jpegReadable, {
       width: 540,
       height: 960,
-      fps: 15,
+      fps: 12,
       inputType: VideoStreamType.Arbitrary,
-      inputArgs: ["-f", "image2pipe", "-vcodec", "mjpeg", "-framerate", "15"],
+      inputArgs: ["-f", "mpjpeg", "-r", "12"],
     }));
     call.subscribe(audioPlayer);
     audioPlayer.play(createAudioResource(audioReadable, { inputType: StreamType.Raw }));
@@ -306,23 +388,62 @@ async function startCall(session, chatId) {
     remoteProc,
   };
 
+  call.on("videoUpgradeRequest", () => {
+    try { void call.acceptVideo({ fps: 12 }).catch(() => {}); } catch { /* ignore */ }
+  });
+
   call.on("stateChange", (_from, to) => {
     const st = to?.status;
     if (st === CallStatus.Active) {
-      session.callState = { status: "active", chatId: jid, error: "", reason: "active", updatedAt: nowMs() };
+      if (session.callState?.status !== "error") {
+        session.callState = { status: "active", chatId: jid, error: "", reason: "active", message: "Live on WhatsApp", updatedAt: nowMs() };
+      }
     } else if (st === CallStatus.Offering || st === CallStatus.Ringing || st === CallStatus.Connecting) {
       if (session.callState?.status !== "error") {
         session.callState = { status: "ringing", chatId: jid, error: "", reason: st || "ringing", updatedAt: nowMs() };
       }
     } else if (st === CallStatus.Ended) {
-      const r = to.endReason || session.currentCall?.state?.endReason || {};
-      if (r.by === "peer" && r.reason === "declined") {
-        session.callState = { status: "declined", chatId: jid, error: "Call declined.", reason: "declined", updatedAt: nowMs() };
-      } else if (r.by === "media") {
-        session.callState = { status: "error", chatId: jid, error: "WhatsApp media link failed or timed out.", reason: "media_failed", updatedAt: nowMs() };
-      } else {
-        session.callState = { status: "ended", chatId: jid, error: "", reason: r.by || "ended", updatedAt: nowMs() };
+      const r = to.endReason || call.state?.endReason || {};
+      const by = String(r.by || "");
+      const code = String(r.reason || "");
+      const detail = typeof r.detail === "string" ? cleanLogText(r.detail, 100) : "";
+      let status = "ended";
+      let reason = code || by || "ended";
+      let message = "Call ended";
+
+      if (by === "peer" && code === "declined") {
+        status = "declined";
+        reason = "declined";
+        message = "Call declined";
+      } else if (by === "peer" && code === "busy") {
+        status = "busy";
+        reason = "busy";
+        message = "Contact is busy";
+      } else if (by === "peer" && /no_answer|timeout|missed/i.test(code)) {
+        status = "missed";
+        reason = code || "no_answer";
+        message = "No answer";
+      } else if (by === "media" && !session.currentCallLocalEnd) {
+        status = "error";
+        reason = "media_failed";
+        const mediaCause = code || detail || session.mediaError || "media relay error";
+        message = `WhatsApp media link failed (${cleanLogText(mediaCause, 80)})`;
+      } else if (by === "connection") {
+        status = "ended";
+        reason = "whatsapp_socket_closed";
+        message = "WhatsApp connection dropped — try calling again";
+      } else if (by === "local" || session.currentCallLocalEnd) {
+        status = "ended";
+        reason = "local_end";
+        message = "Call ended";
+      } else if (code && !/^terminate$/i.test(code)) {
+        message = `Call ended (${cleanLogText(code, 60)})`;
       }
+
+      const stateObj = { status, chatId: jid, error: status === "error" ? message : "", reason, by, endReasonCode: code, message, updatedAt: nowMs() };
+      session.callState = stateObj;
+      session.lastCallEnd = { status, reason, by, code, message, mediaError: session.mediaError || "", at: stateObj.updatedAt };
+      log(`call ended: status=${status} by=${by} code=${code} reason=${reason} message=${message}`);
       if (session.currentCall === call) session.currentCall = null;
       if (session.callRuntime?.videoPlayer === videoPlayer) clearCallPumps(session);
     }
@@ -353,7 +474,13 @@ function makeSession(token) {
     getCallManager() {
       if (!this.callManager || this.callManagerSock !== this.sock) {
         try { this.callManager?.destroy?.(); } catch {}
-        this.callManager = createCallManager(this.sock);
+        this.callManager = createCallManager(this.sock, {
+          dialRelay: createNodeDatachannelDialer({ timeoutMs: 20000 }),
+        });
+        this.callManager.on?.("error", (err) => {
+          this.mediaError = cleanLogText(err?.message || err, 160);
+          log("callManager error:", this.mediaError);
+        });
         this.callManagerSock = this.sock;
       }
       return this.callManager;
@@ -370,11 +497,18 @@ function makeSession(token) {
     latestJpeg: Buffer.alloc(0),
     remoteJpeg: Buffer.alloc(0),
     currentCall: null,
+    currentCallLocalEnd: false,
     callRuntime: null,
     callState: { status: "idle", chatId: "", error: "", reason: "", updatedAt: nowMs() },
     reconnectTimer: null,
     generation: 0,
     lastPairCodeAt: 0,
+    voipLogs: [],
+    mediaError: "",
+    framesReceived: 0,
+    hasLiveFrame: false,
+    lastCallEnd: null,
+    lastDisconnect: null,
   };
   return s;
 }
@@ -408,8 +542,13 @@ async function startSocket(session, { forceFresh = false } = {}) {
   const sock = makeWASocket({
     auth: state,
     printQRInTerminal: false,
-    browser: ["InspireTech", "Chrome", "120.0.0"],
+    browser: Browsers.ubuntu("Chrome"),
     markOnlineOnConnect: false,
+    keepAliveIntervalMs: 20000,
+    connectTimeoutMs: 60000,
+    retryRequestDelayMs: 350,
+    syncFullHistory: false,
+    logger: makeSessionLogger(session),
   });
   session.sock = sock;
   session.status = "connecting";
@@ -440,20 +579,39 @@ async function startSocket(session, { forceFresh = false } = {}) {
       const rawId = sock.user?.id || "";
       session.phone = rawId.split("@")[0].split(":")[0];
       session.pushName = sock.user?.name || sock.user?.verifiedName || session.pushName || "";
-      session.callState = { status: "idle", chatId: "", error: "", reason: "", updatedAt: nowMs() };
+      if (!session.currentCall && !["ringing", "active", "starting"].includes(session.callState?.status)) {
+        session.callState = { status: "idle", chatId: "", error: "", reason: "", updatedAt: nowMs() };
+      }
       log(`WhatsApp connected for session (${session.phone || "unknown"})`);
     }
     if (connection === "close") {
-      if (session.currentCall) {
-        void endCall(session, "connection_closed", "ended");
+      const code = lastDisconnect?.error?.output?.statusCode ?? lastDisconnect?.error?.statusCode;
+      const loggedOut = code === DisconnectReason.loggedOut;
+      const errMsg = cleanLogText(lastDisconnect?.error?.message || "", 120);
+      session.lastDisconnect = { code: code || 0, loggedOut, error: errMsg, at: nowMs() };
+      log(`WhatsApp connection closed (code=${code}, loggedOut=${loggedOut}, msg=${errMsg})`);
+
+      // Do NOT call call.hangup() on socket drop — that would send <terminate> to the
+      // peer. CallManager's own socket-close handler ends calls locally; clean up
+      // local media pumps and report the real reason instead.
+      if (session.currentCall || ["ringing", "active", "starting"].includes(session.callState?.status)) {
+        clearCallPumps(session);
+        session.currentCall = null;
+        session.remoteJpeg = Buffer.alloc(0);
+        session.callState = {
+          status: "ended",
+          chatId: session.callState?.chatId || "",
+          error: "",
+          reason: "whatsapp_socket_closed",
+          by: "connection",
+          message: `WhatsApp connection dropped (code ${code || "?"})`,
+          updatedAt: nowMs(),
+        };
       }
+
       try { session.callManager?.destroy?.(); } catch {}
       session.callManager = null;
       session.callManagerSock = null;
-
-      const code = lastDisconnect?.error?.output?.statusCode ?? lastDisconnect?.error?.statusCode;
-      const loggedOut = code === DisconnectReason.loggedOut;
-      log(`WhatsApp connection closed (code=${code}, loggedOut=${loggedOut})`);
       if (loggedOut) {
         session.status = "logged_out";
         session.qrDataUrl = "";
@@ -691,12 +849,37 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (pathName === "/internal/call/status" && req.method === "GET") {
-      return json(res, 200, { ok: true, call: session.callState });
+      const active = session.currentCall;
+      return json(res, 200, {
+        ok: true,
+        call: session.callState,
+        mediaError: session.mediaError || "",
+        framesReceived: session.framesReceived || 0,
+        diag: {
+          hasCall: Boolean(active),
+          status: active?.status || "",
+          sendingVideo: Boolean(active?.videoEnabled),
+          videoStates: active?.videoStates || null,
+          videoDropped: Number(active?.videoFramesDropped || 0),
+          videoPlayerState: session.callRuntime?.videoPlayer?.state?.status || "",
+          mediaStats: active ? String(active.mediaStats || "").slice(0, 220) : "",
+          voipLogs: session.voipLogs.slice(-6),
+        },
+      });
     }
 
     if (pathName === "/internal/call/frame" && req.method === "POST") {
       const raw = await readBody(req, 4 * 1024 * 1024);
-      if (raw.length > 0) session.latestJpeg = raw;
+      if (raw.length > 0) {
+        session.latestJpeg = raw;
+        session.framesReceived = (session.framesReceived || 0) + 1;
+        // Force an IDR as soon as real character frames arrive so the peer can
+        // decode immediately instead of waiting on the 2s GOP interval.
+        if (!session.hasLiveFrame) {
+          session.hasLiveFrame = true;
+          try { session.callRuntime?.videoPlayer?.requestKeyframe?.(); } catch {}
+        }
+      }
       return json(res, 200, { ok: true });
     }
 
@@ -727,10 +910,14 @@ async function parentWatchdog() {
   }, 5000);
 }
 
-server.listen(PORT, "127.0.0.1", () => {
-  log(`WhatsApp sidecar listening on 127.0.0.1:${PORT}`);
-  void parentWatchdog();
-});
+if (process.env.WA_SIDECAR_NO_LISTEN !== "1") {
+  server.listen(PORT, "127.0.0.1", () => {
+    log(`WhatsApp sidecar listening on 127.0.0.1:${PORT}`);
+    void parentWatchdog();
+  });
+}
+
+export { startCall, endCall, makeSession, sessions, getSession };
 
 process.on("uncaughtException", (err) => {
   log("uncaughtException (kept alive):", err?.message || err);

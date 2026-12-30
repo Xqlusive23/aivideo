@@ -4106,6 +4106,46 @@ export default function App() {
     setTelegramCall(null);
   }, [accessToken]);
 
+  // === Guarded post-ring live transformation (shared by Telegram/WhatsApp/Messenger) ===
+  // Once a call is placed/ringing, live transformation failure must NEVER end the call.
+  // Instead show an inline Retry banner and feed frames as soon as the stream is live.
+  const settleCallTransformation = async (setCallFn) => {
+    const deadline = Date.now() + 18000;
+    while (Date.now() < deadline && !isRunningRef.current) {
+      if (!startInProgressRef.current && lastTransformFailRef.current) break;
+      await new Promise((r) => setTimeout(r, 350));
+    }
+    if (isRunningRef.current) {
+      setCallFn((prev) => (prev ? { ...prev, transformState: "live", transformError: "" } : prev));
+      return true;
+    }
+    const reason = lastTransformFailRef.current || "Live character feed is still starting (check credits & camera permission).";
+    setCallFn((prev) => (prev ? { ...prev, transformState: "failed", transformError: reason } : prev));
+    return false;
+  };
+
+  const runCallTransformationSafe = (setCallFn) => {
+    return (!isRunningRef.current ? startTransformation() : Promise.resolve())
+      .catch((e) => {
+        if (!lastTransformFailRef.current) lastTransformFailRef.current = e?.message || "Live transformation failed";
+      })
+      .then(() => settleCallTransformation(setCallFn));
+  };
+
+  const retryCallLiveTransform = (kind) => {
+    const setCallFn = kind === "telegram" ? setTelegramCall : kind === "whatsapp" ? setWhatsappCall : setMessengerCall;
+    setCallAppError("");
+    setCallFn((prev) => (prev ? { ...prev, transformState: "starting", transformError: "" } : prev));
+    void runCallTransformationSafe(setCallFn);
+  };
+
+  useEffect(() => {
+    if (!isRunning || !outputStream) return;
+    setWhatsappCall((prev) => (prev?.transformState === "failed" ? { ...prev, transformState: "live", transformError: "" } : prev));
+    setTelegramCall((prev) => (prev?.transformState === "failed" ? { ...prev, transformState: "live", transformError: "" } : prev));
+    setMessengerCall((prev) => (prev?.transformState === "failed" ? { ...prev, transformState: "live", transformError: "" } : prev));
+  }, [isRunning, outputStream]);
+
   const startTelegramCall = async () => {
     const contact = selectedTelegramContact;
     if (!contact?.id) { setCallAppError("Pick a chat first."); return; }
@@ -4116,24 +4156,16 @@ export default function App() {
     try {
       if (mobileOutputFocus) await exitOutputTheater();
       if (telegramCall) await endTelegramCall();
-      suppressMobileTheaterRef.current = true;
-      setTelegramCall({ contact, status: "starting", statusText: "Starting live transformation...", minimized: false });
-      const callStart = telegramApi("/api/telegram/call/start", {
+    } catch { /* ignore */ }
+    suppressMobileTheaterRef.current = true;
+    setTelegramCall({ contact, status: "starting", statusText: "Starting live transformation...", minimized: false, transformState: "starting", transformError: "" });
+    const transformTask = runCallTransformationSafe(setTelegramCall);
+    try {
+      await telegramApi("/api/telegram/call/start", {
         token: accessToken,
         method: "POST",
         body: { chatId: contact.id, accessHash: contact.accessHash || "" },
       });
-      const transformStart = !isRunningRef.current ? startTransformation() : Promise.resolve();
-      await callStart;
-      setTelegramCall((prev) => (prev ? { ...prev, status: "ringing", statusText: "Ringing on Telegram..." } : prev));
-      await transformStart;
-      if (!isRunningRef.current) {
-        throw new Error(
-          lastTransformFailRef.current
-            ? `Live transformation did not start: ${lastTransformFailRef.current}`
-            : "Live transformation did not start. Check credits, reference image, or studio status."
-        );
-      }
     } catch (e) {
       const msg = e?.message || "Could not start Telegram call.";
       setCallAppError(msg);
@@ -4141,9 +4173,12 @@ export default function App() {
       stopTransformationRef.current?.();
       setTelegramCall(null);
       suppressMobileTheaterRef.current = false;
-    } finally {
       setTelegramChatBusy(false);
+      return;
     }
+    setTelegramChatBusy(false);
+    setTelegramCall((prev) => (prev ? { ...prev, status: "ringing", statusText: "Ringing on Telegram..." } : prev));
+    await transformTask;
   };
 
   const hasActiveTelegramCall = Boolean(telegramCall);
@@ -4383,22 +4418,16 @@ export default function App() {
     try {
       if (mobileOutputFocus) await exitOutputTheater();
       if (whatsappCall) await endWhatsappCall();
-      suppressMobileTheaterRef.current = true;
-      setWhatsappCall({ contact, status: "starting", statusText: "Starting live transformation..." });
-      const callStart = telegramApi("/api/whatsapp/call/start", {
+    } catch { /* ignore */ }
+    suppressMobileTheaterRef.current = true;
+    setWhatsappCall({ contact, status: "starting", statusText: "Starting live transformation...", transformState: "starting", transformError: "" });
+    const transformTask = runCallTransformationSafe(setWhatsappCall);
+    try {
+      await telegramApi("/api/whatsapp/call/start", {
         token: accessToken,
         method: "POST",
         body: { chatId: contact.id },
       });
-      const transformStart = !isRunningRef.current ? startTransformation() : Promise.resolve();
-      await callStart;
-      setWhatsappCall((prev) => (prev ? { ...prev, status: "ringing", statusText: "Ringing on WhatsApp..." } : prev));
-      await transformStart;
-      if (!isRunningRef.current) {
-        throw new Error(lastTransformFailRef.current
-          ? `Live transformation did not start: ${lastTransformFailRef.current}`
-          : "Live transformation did not start.");
-      }
     } catch (e) {
       const msg = e?.message || "Could not start WhatsApp call.";
       setCallAppError(msg);
@@ -4406,9 +4435,12 @@ export default function App() {
       stopTransformationRef.current?.();
       setWhatsappCall(null);
       suppressMobileTheaterRef.current = false;
-    } finally {
       setTelegramChatBusy(false);
+      return;
     }
+    setTelegramChatBusy(false);
+    setWhatsappCall((prev) => (prev ? { ...prev, status: "ringing", statusText: "Ringing on WhatsApp..." } : prev));
+    await transformTask;
   };
 
   const hasActiveWhatsappCall = Boolean(whatsappCall);
@@ -4431,14 +4463,16 @@ export default function App() {
         const data = await telegramApi("/api/whatsapp/call/status", { token: accessToken });
         if (cancelled) return;
         const st = data?.call?.status || "ringing";
-        const detail = st === "error" && data?.call?.error ? data.call.error : labels[st] || "Ringing on WhatsApp...";
+        const reason = data?.call?.reason || "";
+        const serverMsg = typeof data?.call?.message === "string" ? data.call.message : "";
+        const detail = (st === "error" ? (data?.call?.error || serverMsg) : serverMsg) || labels[st] || "Ringing on WhatsApp...";
         setWhatsappCall((prev) => (prev ? { ...prev, status: st, statusText: detail } : prev));
         if (["ended", "declined", "busy", "missed", "error"].includes(st)) {
           terminal = true;
           suppressMobileTheaterRef.current = false;
-          if (st === "error") setCallAppError(detail);
+          if (st === "error" || reason === "whatsapp_socket_closed") setCallAppError(detail);
           stopTransformationRef.current?.();
-          window.setTimeout(() => setWhatsappCall(null), st === "error" ? 5000 : 3200);
+          window.setTimeout(() => setWhatsappCall(null), 5000);
         }
       } catch { /* keep polling */ }
     };
@@ -4542,7 +4576,7 @@ export default function App() {
         });
       }, "image/jpeg", 0.72);
     };
-    const id = window.setInterval(pushFrame, 66);
+    const id = window.setInterval(pushFrame, 83);
     return () => {
       cancelled = true;
       window.clearInterval(id);
@@ -4588,22 +4622,16 @@ export default function App() {
     try {
       if (mobileOutputFocus) await exitOutputTheater();
       if (messengerCall) await endMessengerCall();
-      suppressMobileTheaterRef.current = true;
-      setMessengerCall({ contact, status: "starting", statusText: "Opening Messenger & placing call..." });
-      const callStart = telegramApi("/api/messenger/call/start", {
+    } catch { /* ignore */ }
+    suppressMobileTheaterRef.current = true;
+    setMessengerCall({ contact, status: "starting", statusText: "Opening Messenger & placing call...", transformState: "starting", transformError: "" });
+    const transformTask = runCallTransformationSafe(setMessengerCall);
+    try {
+      await telegramApi("/api/messenger/call/start", {
         token: accessToken,
         method: "POST",
         body: { threadId: contact.id, chatId: contact.id, contactName: contact.name },
       });
-      const transformStart = !isRunningRef.current ? startTransformation() : Promise.resolve();
-      await callStart;
-      setMessengerCall((prev) => (prev ? { ...prev, status: "ringing", statusText: "Ringing on Messenger..." } : prev));
-      await transformStart;
-      if (!isRunningRef.current) {
-        throw new Error(lastTransformFailRef.current
-          ? `Live transformation did not start: ${lastTransformFailRef.current}`
-          : "Live transformation did not start.");
-      }
     } catch (e) {
       const msg = e?.message || "Could not start Messenger call.";
       setCallAppError(msg);
@@ -4614,9 +4642,12 @@ export default function App() {
       stopTransformationRef.current?.();
       setMessengerCall(null);
       suppressMobileTheaterRef.current = false;
-    } finally {
       setTelegramChatBusy(false);
+      return;
     }
+    setTelegramChatBusy(false);
+    setMessengerCall((prev) => (prev ? { ...prev, status: "ringing", statusText: "Ringing on Messenger..." } : prev));
+    await transformTask;
   };
 
   const hasActiveMessengerCall = Boolean(messengerCall);
@@ -4638,14 +4669,15 @@ export default function App() {
         if (cancelled) return;
         const st = data?.call?.status || "ringing";
         if (st === "idle") return;
-        const detail = st === "error" && data?.call?.error ? data.call.error : labels[st] || "Ringing on Messenger...";
+        const reason = data?.call?.reason || "";
+        const detail = st === "error" && data?.call?.error ? data.call.error : (reason === "call_window_closed" ? "Call window closed" : labels[st] || "Ringing on Messenger...");
         setMessengerCall((prev) => (prev ? { ...prev, status: st, statusText: detail } : prev));
         if (["ended", "declined", "busy", "missed", "error"].includes(st)) {
           terminal = true;
           suppressMobileTheaterRef.current = false;
           if (st === "error") setCallAppError(detail);
           stopTransformationRef.current?.();
-          window.setTimeout(() => setMessengerCall(null), st === "error" ? 5000 : 3200);
+          window.setTimeout(() => setMessengerCall(null), st === "error" ? 6000 : 4500);
         }
       } catch { /* keep polling */ }
     };
@@ -6873,6 +6905,12 @@ export default function App() {
           <div className="itc-tg-call-ref">
             <span>{telegramCall.statusText || "Ringing on Telegram..."}</span>
           </div>
+          {telegramCall.transformState === "failed" && (
+            <div className="itc-call-transform-warn">
+              <span>{telegramCall.transformError || "Live character is not running yet."} Your call is still connected.</span>
+              <button type="button" onClick={() => retryCallLiveTransform("telegram")}>Retry live video</button>
+            </div>
+          )}
           <button type="button" className="itc-btn itc-btn-stop itc-tg-call-end" onClick={() => void endTelegramCall()}>
             {["ended", "declined", "busy", "missed", "error"].includes(telegramCall.status) ? "Close" : "End call"}
           </button>
@@ -6910,6 +6948,12 @@ export default function App() {
           <div className="itc-tg-call-ref">
             <span>{whatsappCall.statusText || "WhatsApp video call"}</span>
           </div>
+          {whatsappCall.transformState === "failed" && (
+            <div className="itc-call-transform-warn">
+              <span>{whatsappCall.transformError || "Live character is not running yet."} Your call is still connected.</span>
+              <button type="button" onClick={() => retryCallLiveTransform("whatsapp")}>Retry live video</button>
+            </div>
+          )}
           {callAppError && <div className="itc-call-share-error" style={{ marginBottom: 8 }}>{callAppError}</div>}
           <button type="button" className="itc-btn itc-btn-stop itc-tg-call-end" onClick={() => void endWhatsappCall()}>
             {["ended", "declined", "busy", "missed", "error"].includes(whatsappCall.status) ? "Close" : "End call"}
@@ -6948,6 +6992,12 @@ export default function App() {
           <div className="itc-tg-call-ref">
             <span>{messengerCall.statusText || "Messenger video call"}</span>
           </div>
+          {messengerCall.transformState === "failed" && (
+            <div className="itc-call-transform-warn">
+              <span>{messengerCall.transformError || "Live character is not running yet."} Your call is still connected.</span>
+              <button type="button" onClick={() => retryCallLiveTransform("messenger")}>Retry live video</button>
+            </div>
+          )}
           {callAppError && <div className="itc-call-share-error" style={{ marginBottom: 8 }}>{callAppError}</div>}
           <button type="button" className="itc-btn itc-btn-stop itc-tg-call-end" onClick={() => void endMessengerCall()}>
             {["ended", "declined", "busy", "missed", "error"].includes(messengerCall.status) ? "Close" : "End call"}

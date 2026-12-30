@@ -30,6 +30,7 @@ let spawnPromise = null;
 let npmInstallPromise = null;
 let lastHealthOkAt = 0;
 let lastWaError = "";
+let lastWaCallDiag = null;
 
 function sanitize(s) {
   return String(s || "").replace(/\b\d{7,}\b/g, "<id>").slice(0, 200);
@@ -46,7 +47,7 @@ export function getWhatsAppBridgeState() {
 }
 
 export function getWhatsAppDiagnostics() {
-  return { whatsappSidecar: getWhatsAppBridgeState(), whatsappLastError: lastWaError };
+  return { whatsappSidecar: getWhatsAppBridgeState(), whatsappLastError: lastWaError, whatsappCallDiag: lastWaCallDiag };
 }
 
 async function healthOk() {
@@ -239,6 +240,20 @@ export function registerWhatsAppRoutes(app, { requireToken }) {
       if (!data) {
         lastWaError = "Invalid WhatsApp service response.";
         return res.status(502).json({ error: "WhatsApp service returned an invalid response." });
+      }
+      if (subpath === "/call/status" && r.ok && data?.call) {
+        const st = data.call.status || "";
+        lastWaCallDiag = {
+          status: st,
+          reason: data.call.reason || "",
+          by: data.call.by || "",
+          message: data.call.message || "",
+          mediaError: data.mediaError || "",
+          framesReceived: Number(data.framesReceived || 0),
+          videoPlayerState: data.diag?.videoPlayerState || "",
+          videoStates: data.diag?.videoStates || null,
+          updatedAt: Date.now(),
+        };
       }
       if (!r.ok && r.status !== 401 && data?.error) {
         lastWaError = sanitize(`${subpath}: ${data.error}`);
