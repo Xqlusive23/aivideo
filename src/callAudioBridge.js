@@ -19,6 +19,7 @@ export class CallAudioClient {
     ledgerUrl,
     initialMicMuted = false,
     initialSpeakerMuted = false,
+    micStartDelayMs = 0,
     onStatus,
   }) {
     this.app = app;
@@ -40,6 +41,10 @@ export class CallAudioClient {
     this.micZeroGain = null;
     this.micAccum = [];
     this.micError = "";
+    this.micStartDelayMs = Math.max(0, Number(micStartDelayMs) || 0);
+    this.micDelayTimer = null;
+    this.micRetryTimer = null;
+    this.micRetryCount = 0;
 
     this.playCtx = null;
     this.speakerGain = null;
@@ -109,7 +114,16 @@ export class CallAudioClient {
     }
 
     this.connectWs();
-    await this.startMic();
+    if (this.micStartDelayMs > 0) {
+      // Let camera prime / Vidu camera capture settle first so mic opens cleanly
+      // with zero device contention on mobile WebViews.
+      this.micDelayTimer = window.setTimeout(() => {
+        this.micDelayTimer = null;
+        if (this.running && !this.micStream) void this.startMic();
+      }, this.micStartDelayMs);
+    } else {
+      await this.startMic();
+    }
     if (this.playCtx && this.playCtx.state !== "running") {
       this.reportStatus("need_unlock", "Tap anywhere on this call screen to enable call sound.");
     }
@@ -172,6 +186,7 @@ export class CallAudioClient {
 
   async startMic() {
     if (!this.running) return;
+    if (this.micStream && this.micStream.getAudioTracks().some((t) => t.readyState === "live")) return;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -263,6 +278,7 @@ export class CallAudioClient {
       zero.connect(ctx.destination); // zero-gain only: triggers callbacks, 0 dB silence
 
       this.micError = "";
+      this.micRetryCount = 0;
       if (this.playCtx || this.ws) this.reportStatus(this.micMuted ? "muted" : "ready", "Microphone live");
     } catch (e) {
       const msg = e?.name === "NotAllowedError" || e?.name === "SecurityError"
@@ -270,6 +286,16 @@ export class CallAudioClient {
         : (e?.message || "Could not open microphone.");
       this.micError = msg;
       this.reportStatus("mic_error", msg);
+      // Transient device-busy (NotReadableError / AbortError) during camera startup
+      // recovers automatically without user having to hang up or re-call.
+      if (this.running && e?.name !== "NotAllowedError" && e?.name !== "SecurityError" && this.micRetryCount < 5) {
+        this.micRetryCount += 1;
+        if (this.micRetryTimer) window.clearTimeout(this.micRetryTimer);
+        this.micRetryTimer = window.setTimeout(() => {
+          this.micRetryTimer = null;
+          if (this.running && !this.micStream) void this.startMic();
+        }, 1500);
+      }
     }
   }
 
@@ -326,6 +352,14 @@ export class CallAudioClient {
     if (this.reconnectTimer) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
+    }
+    if (this.micDelayTimer) {
+      window.clearTimeout(this.micDelayTimer);
+      this.micDelayTimer = null;
+    }
+    if (this.micRetryTimer) {
+      window.clearTimeout(this.micRetryTimer);
+      this.micRetryTimer = null;
     }
     if (this.unlockHandler) {
       try {

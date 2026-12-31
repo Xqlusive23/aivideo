@@ -582,6 +582,7 @@ export default function App() {
   const [callSpeakerMuted, setCallSpeakerMuted] = useState(false);
   const [callAudioState, setCallAudioState] = useState({ status: "", message: "" });
   const callAudioClientRef = useRef(null);
+  const nativeCallActiveRef = useRef(false);
   const [telegramStatus, setTelegramStatus] = useState({ configured: false, connected: false, account: null });
   const [telegramContacts, setTelegramContacts] = useState([]);
   const [telegramBusy, setTelegramBusy] = useState(false);
@@ -995,7 +996,9 @@ export default function App() {
   const refreshVideoDevices = refreshMediaDevices;
 
   const openCameraStream = async (deviceId) => {
-    const includeMicrophone = !isMobileLayout || mobileMicEnabled;
+    // During native calls, CallAudioClient owns the microphone exclusively. Camera
+    // prime/open must be video-only so stopping primed tracks never resets the mic session.
+    const includeMicrophone = !nativeCallActiveRef.current && (!isMobileLayout || mobileMicEnabled);
     const audio = includeMicrophone ? buildAudioConstraints(selectedAudioDeviceIdRef.current) : false;
     if (!deviceId) {
       return navigator.mediaDevices.getUserMedia({
@@ -3883,7 +3886,8 @@ export default function App() {
     const activeScene = backgroundChangerAccess && activeBackgroundSceneId
       ? BACKGROUND_SCENES.find((scene) => scene.id === activeBackgroundSceneId) || null
       : null;
-    const audioEnabled = isMobileWebStudio ? mobileMicEnabled : true;
+    const inNativeCallSession = nativeCallActiveRef.current || Boolean(telegramCall || whatsappCall || messengerCall);
+    const audioEnabled = inNativeCallSession ? false : (isMobileWebStudio ? mobileMicEnabled : true);
     // Mobile web studio has no local preview element, so any stream from the
     // setup "camera ready" step would contend with AliRTC's own capture.
     if (!localVideoRef.current && localStreamRef.current) {
@@ -4171,6 +4175,7 @@ export default function App() {
       ledgerUrl: LEDGER_URL,
       initialMicMuted: callMicMuted,
       initialSpeakerMuted: callSpeakerMuted,
+      micStartDelayMs: isRunningRef.current ? 0 : 1500,
       onStatus: (status, message) => setCallAudioState({ status, message }),
     });
     callAudioClientRef.current = session;
@@ -4181,6 +4186,15 @@ export default function App() {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeAudioCallKind, accessToken]);
+
+  const anyNativeCallRunning = Boolean(
+    (whatsappCall && !["ended", "declined", "busy", "missed", "error"].includes(whatsappCall.status)) ||
+    (telegramCall && !["ended", "declined", "busy", "missed", "error"].includes(telegramCall.status)) ||
+    (messengerCall && !["ended", "declined", "busy", "missed", "error"].includes(messengerCall.status))
+  );
+  useEffect(() => {
+    nativeCallActiveRef.current = anyNativeCallRunning;
+  }, [anyNativeCallRunning]);
 
   useEffect(() => {
     callAudioClientRef.current?.setMicMuted(callMicMuted);
@@ -4263,6 +4277,7 @@ export default function App() {
       if (telegramCall) await endTelegramCall();
     } catch { /* ignore */ }
     suppressMobileTheaterRef.current = true;
+    nativeCallActiveRef.current = true;
     setCallMicMuted(!mobileMicEnabled);
     setCallSpeakerMuted(false);
     setCallAudioState({ status: "connecting", message: "Connecting call audio..." });
@@ -4280,6 +4295,7 @@ export default function App() {
       try { await telegramApi("/api/telegram/call/end", { token: accessToken, method: "POST", body: { reason: msg } }); } catch { /* ignore */ }
       stopTransformationRef.current?.();
       setTelegramCall(null);
+      nativeCallActiveRef.current = false;
       suppressMobileTheaterRef.current = false;
       setTelegramChatBusy(false);
       return;
@@ -4528,6 +4544,7 @@ export default function App() {
       if (whatsappCall) await endWhatsappCall();
     } catch { /* ignore */ }
     suppressMobileTheaterRef.current = true;
+    nativeCallActiveRef.current = true;
     setCallMicMuted(!mobileMicEnabled);
     setCallSpeakerMuted(false);
     setCallAudioState({ status: "connecting", message: "Connecting call audio..." });
@@ -4545,6 +4562,7 @@ export default function App() {
       try { await telegramApi("/api/whatsapp/call/end", { token: accessToken, method: "POST", body: { reason: msg } }); } catch { /* ignore */ }
       stopTransformationRef.current?.();
       setWhatsappCall(null);
+      nativeCallActiveRef.current = false;
       suppressMobileTheaterRef.current = false;
       setTelegramChatBusy(false);
       return;
@@ -4833,6 +4851,7 @@ export default function App() {
       if (messengerCall) await endMessengerCall();
     } catch { /* ignore */ }
     suppressMobileTheaterRef.current = true;
+    nativeCallActiveRef.current = true;
     setCallMicMuted(!mobileMicEnabled);
     setCallSpeakerMuted(false);
     setCallAudioState({ status: "connecting", message: "Connecting call audio..." });
@@ -4853,6 +4872,7 @@ export default function App() {
       try { await telegramApi("/api/messenger/call/end", { token: accessToken, method: "POST", body: { reason: msg } }); } catch { /* ignore */ }
       stopTransformationRef.current?.();
       setMessengerCall(null);
+      nativeCallActiveRef.current = false;
       suppressMobileTheaterRef.current = false;
       setTelegramChatBusy(false);
       return;
