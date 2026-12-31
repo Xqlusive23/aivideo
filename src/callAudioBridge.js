@@ -20,6 +20,7 @@ export class CallAudioClient {
     initialMicMuted = false,
     initialSpeakerMuted = false,
     micStartDelayMs = 0,
+    externalMicStream = null,
     onStatus,
   }) {
     this.app = app;
@@ -45,6 +46,9 @@ export class CallAudioClient {
     this.micDelayTimer = null;
     this.micRetryTimer = null;
     this.micRetryCount = 0;
+    this.externalMicStream = externalMicStream || null;
+    this.ownsMicStream = !externalMicStream;
+    this.micGen = 0;
 
     this.playCtx = null;
     this.speakerGain = null;
@@ -119,7 +123,7 @@ export class CallAudioClient {
       // with zero device contention on mobile WebViews.
       this.micDelayTimer = window.setTimeout(() => {
         this.micDelayTimer = null;
-        if (this.running && !this.micStream) void this.startMic();
+        if (this.running && !this.micStream && !this.externalMicStream) void this.startMic();
       }, this.micStartDelayMs);
     } else {
       await this.startMic();
@@ -186,7 +190,12 @@ export class CallAudioClient {
 
   async startMic() {
     if (!this.running) return;
+    if (this.externalMicStream && this.externalMicStream.getAudioTracks?.().some((t) => t.readyState === "live")) {
+      if (this.micStream !== this.externalMicStream) this.setupMicGraph(this.externalMicStream, false);
+      return;
+    }
     if (this.micStream && this.micStream.getAudioTracks().some((t) => t.readyState === "live")) return;
+    const gen = ++this.micGen;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -198,85 +207,11 @@ export class CallAudioClient {
         },
         video: false,
       });
-      if (!this.running) {
+      if (!this.running || gen !== this.micGen || this.externalMicStream) {
         stream.getTracks().forEach((t) => t.stop());
         return;
       }
-      const AC = window.AudioContext || window.webkitAudioContext;
-      const ctx = new AC({ sampleRate: 48000 });
-      this.micCtx = ctx;
-      this.micStream = stream;
-      await ctx.resume().catch(() => {});
-
-      const source = ctx.createMediaStreamSource(stream);
-      this.micSource = source;
-      const gain = ctx.createGain();
-      gain.gain.value = 1.3; // gentle clarity boost
-      this.micGain = gain;
-
-      const processor = ctx.createScriptProcessor(1024, 1, 1);
-      this.micProcessor = processor;
-      const zero = ctx.createGain();
-      zero.gain.value = 0; // essential: never connect mic to speakers
-      this.micZeroGain = zero;
-
-      // iOS Safari often ignores AudioContext({sampleRate}) and runs at hardware
-      // rate (44100 or 48000) — resample from the ACTUAL context rate to 48 kHz with
-      // fractional cursor carry so voice pitch and cadence are always exact.
-      this.micInputRate = ctx.sampleRate || 48000;
-      this.resampleCursor = 0;
-      this.micAccum = [];
-      processor.onaudioprocess = (ev) => {
-        if (!this.running) return;
-        if (this.micMuted) {
-          if (this.micAccum.length) { this.micAccum.length = 0; this.resampleCursor = 0; }
-          return;
-        }
-        const ch = ev.inputBuffer.getChannelData(0);
-        for (let i = 0; i < ch.length; i++) this.micAccum.push(ch[i]);
-
-        const step = this.micInputRate / 48000; // input samples per output sample
-        const avail = this.micAccum.length - this.resampleCursor;
-        const totalOutSamples = Math.floor((avail - 1) / step);
-        const frames = Math.floor(totalOutSamples / 960); // complete 20 ms frames only
-
-        for (let f = 0; f < frames; f++) {
-          const out = new Uint8Array(1921);
-          out[0] = 0x01;
-          let pos = this.resampleCursor + f * 960 * step;
-          for (let i = 0; i < 960; i++) {
-            const i0 = Math.floor(pos);
-            const frac = pos - i0;
-            const a = this.micAccum[i0] || 0;
-            const b = this.micAccum[i0 + 1] !== undefined ? this.micAccum[i0 + 1] : a;
-            const s = Math.max(-1, Math.min(1, a + (b - a) * frac));
-            const v = s < 0 ? Math.round(s * 32768) : Math.round(s * 32767);
-            out[1 + i * 2] = v & 0xff;
-            out[1 + i * 2 + 1] = (v >> 8) & 0xff;
-            pos += step;
-          }
-          if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-            try { this.ws.send(out); } catch { /* ignore */ }
-          }
-        }
-
-        if (frames > 0) {
-          const consumedFloat = this.resampleCursor + frames * 960 * step;
-          const dropWhole = Math.floor(consumedFloat);
-          this.micAccum.splice(0, dropWhole);
-          this.resampleCursor = consumedFloat - dropWhole;
-        }
-        if (this.micAccum.length > this.micInputRate * 2) {
-          this.micAccum.length = 0;
-          this.resampleCursor = 0;
-        }
-      };
-
-      source.connect(gain);
-      gain.connect(processor);
-      processor.connect(zero);
-      zero.connect(ctx.destination); // zero-gain only: triggers callbacks, 0 dB silence
-
+      this.setupMicGraph(stream, true);
       this.micError = "";
       this.micRetryCount = 0;
       if (this.playCtx || this.ws) this.reportStatus(this.micMuted ? "muted" : "ready", "Microphone live");
@@ -286,8 +221,6 @@ export class CallAudioClient {
         : (e?.message || "Could not open microphone.");
       this.micError = msg;
       this.reportStatus("mic_error", msg);
-      // Transient device-busy (NotReadableError / AbortError) during camera startup
-      // recovers automatically without user having to hang up or re-call.
       if (this.running && e?.name !== "NotAllowedError" && e?.name !== "SecurityError" && this.micRetryCount < 5) {
         this.micRetryCount += 1;
         if (this.micRetryTimer) window.clearTimeout(this.micRetryTimer);
@@ -297,6 +230,113 @@ export class CallAudioClient {
         }, 1500);
       }
     }
+  }
+
+  setupMicGraph(stream, ownsStream) {
+    const tracks = stream?.getAudioTracks?.() || [];
+    if (!tracks.length) return;
+    try { this.micSource?.disconnect(); } catch { /* ignore */ }
+    if (this.micStream && this.ownsMicStream && this.micStream !== stream) {
+      try { this.micStream.getTracks().forEach((t) => t.stop()); } catch { /* ignore */ }
+    }
+
+    const AC = window.AudioContext || window.webkitAudioContext;
+    const ctx = this.micCtx && this.micCtx.state !== "closed" ? this.micCtx : new AC();
+    this.micCtx = ctx;
+    ctx.resume().catch(() => {});
+
+    this.micStream = stream;
+    this.ownsMicStream = Boolean(ownsStream);
+    this.micInputRate = ctx.sampleRate || 48000;
+    this.resampleCursor = 0;
+    this.micAccum = [];
+
+    const source = ctx.createMediaStreamSource(stream);
+    this.micSource = source;
+    const gain = ctx.createGain();
+    gain.gain.value = 1.3;
+    this.micGain = gain;
+
+    const processor = ctx.createScriptProcessor(1024, 1, 1);
+    this.micProcessor = processor;
+    const zero = ctx.createGain();
+    zero.gain.value = 0;
+    this.micZeroGain = zero;
+
+    processor.onaudioprocess = (ev) => {
+      if (!this.running) return;
+      if (this.micMuted) {
+        if (this.micAccum.length) { this.micAccum.length = 0; this.resampleCursor = 0; }
+        return;
+      }
+      const ch = ev.inputBuffer.getChannelData(0);
+      for (let i = 0; i < ch.length; i++) this.micAccum.push(ch[i]);
+
+      const step = this.micInputRate / 48000;
+      const avail = this.micAccum.length - this.resampleCursor;
+      const totalOutSamples = Math.floor((avail - 1) / step);
+      const frames = Math.floor(totalOutSamples / 960);
+
+      for (let f = 0; f < frames; f++) {
+        const out = new Uint8Array(1921);
+        out[0] = 0x01;
+        let pos = this.resampleCursor + f * 960 * step;
+        for (let i = 0; i < 960; i++) {
+          const i0 = Math.floor(pos);
+          const frac = pos - i0;
+          const a = this.micAccum[i0] || 0;
+          const b = this.micAccum[i0 + 1] !== undefined ? this.micAccum[i0 + 1] : a;
+          const sv = Math.max(-1, Math.min(1, a + (b - a) * frac));
+          const v = sv < 0 ? Math.round(sv * 32768) : Math.round(sv * 32767);
+          out[1 + i * 2] = v & 0xff;
+          out[1 + i * 2 + 1] = (v >> 8) & 0xff;
+          pos += step;
+        }
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+          try { this.ws.send(out); } catch { /* ignore */ }
+        }
+      }
+
+      if (frames > 0) {
+        const consumedFloat = this.resampleCursor + frames * 960 * step;
+        const dropWhole = Math.floor(consumedFloat);
+        this.micAccum.splice(0, dropWhole);
+        this.resampleCursor = consumedFloat - dropWhole;
+      }
+      if (this.micAccum.length > this.micInputRate * 2) {
+        this.micAccum.length = 0;
+        this.resampleCursor = 0;
+      }
+    };
+
+    try { this.micGain.disconnect(); } catch { /* ignore */ }
+    source.connect(this.micGain);
+    this.micGain.connect(processor);
+    processor.connect(zero);
+    zero.connect(ctx.destination);
+  }
+
+  // Switch between external voice bus stream (e.g. RVC voice controller output)
+  // and CallAudioClient's own raw microphone without dropping the call WebSocket.
+  setExternalMicStream(stream) {
+    if (!this.running) return;
+    this.micGen += 1; // supersede any in-flight/delayed internal getUserMedia
+    if (this.micDelayTimer) { window.clearTimeout(this.micDelayTimer); this.micDelayTimer = null; }
+    if (stream && stream.getAudioTracks?.().length) {
+      this.externalMicStream = stream;
+      if (this.micStream !== stream) {
+        this.setupMicGraph(stream, false);
+        this.micError = "";
+      }
+      return;
+    }
+    // Switch back to internal mic.
+    this.externalMicStream = null;
+    try { this.micSource?.disconnect(); } catch { /* ignore */ }
+    this.micSource = null;
+    this.micStream = null;
+    this.ownsMicStream = true;
+    void this.startMic();
   }
 
   playPcmBytes(bytes) {
@@ -380,10 +420,10 @@ export class CallAudioClient {
     if (this.micGain) { try { this.micGain.disconnect(); } catch { /* ignore */ } this.micGain = null; }
     if (this.micSource) { try { this.micSource.disconnect(); } catch { /* ignore */ } this.micSource = null; }
     if (this.micZeroGain) { try { this.micZeroGain.disconnect(); } catch { /* ignore */ } this.micZeroGain = null; }
-    if (this.micStream) {
+    if (this.micStream && this.ownsMicStream) {
       try { this.micStream.getTracks().forEach((t) => t.stop()); } catch { /* ignore */ }
-      this.micStream = null;
     }
+    this.micStream = null;
     if (this.micCtx) {
       try { void this.micCtx.close().catch(() => {}); } catch { /* ignore */ }
       this.micCtx = null;

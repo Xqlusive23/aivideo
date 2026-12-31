@@ -66,6 +66,27 @@ export function loadAliRtcSdk() {
   return sdkPromise;
 }
 
+function installCustomAudioCapture(audioStream) {
+  if (!audioStream || typeof navigator === "undefined" || !navigator.mediaDevices) return () => {};
+  const md = navigator.mediaDevices;
+  const origGum = md.getUserMedia;
+  const wrapped = async (constraints) => {
+    if (constraints && constraints.audio) {
+      const aTracks = audioStream.getAudioTracks().filter((t) => t.readyState === "live");
+      if (constraints.video) {
+        const vs = await origGum.call(md, { video: constraints.video });
+        return new MediaStream([...vs.getVideoTracks(), ...aTracks]);
+      }
+      return new MediaStream([...aTracks]);
+    }
+    return origGum.call(md, constraints);
+  };
+  md.getUserMedia = wrapped;
+  return () => {
+    try { if (md.getUserMedia === wrapped) md.getUserMedia = origGum; } catch { /* ignore */ }
+  };
+}
+
 function buildWsUrl(ledgerUrl, liveId, token) {
   const url = new URL(ledgerUrl);
   const protocol = url.protocol === "https:" ? "wss:" : "ws:";
@@ -100,6 +121,7 @@ export class ViduEditingController {
     videoHeight,
     audioEnabled = true,
     audioDeviceId,
+    audioStream,
     localVideo,
     outputVideo,
     onEvent,
@@ -118,6 +140,7 @@ export class ViduEditingController {
     this.cameraConfigTimer = null;
     this.audioEnabled = audioEnabled !== false;
     this.audioDeviceId = audioDeviceId || null;
+    this.customAudioStream = audioStream || null;
     this.localVideo = localVideo || null;
     this.outputVideo = outputVideo || null;
     this.onEvent = onEvent || (() => {});
@@ -253,37 +276,43 @@ export class ViduEditingController {
     // flag false here prevents AliRTC from opening the mic at all (mobile users
     // can run video-only). Leave it true otherwise so the normal join flow opens
     // and publishes the mic exactly once.
+    const wantAudio = this.customAudioStream ? true : this.audioEnabled;
+    const rtc = this.creation.rtc;
+    const restoreAudioGum = installCustomAudioCapture(this.customAudioStream);
     try {
-      await engine.publishLocalAudioStream(this.audioEnabled);
-    } catch (err) {
-      this.onEvent({
-        event: "audio_device_warning",
-        message: `Could not set microphone state: ${err?.message || String(err)}`,
-      });
-    }
-    if (this.audioEnabled && this.audioDeviceId) {
       try {
-        await engine.setAudioConstraints({
-          deviceId: this.audioDeviceId,
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        });
+        await engine.publishLocalAudioStream(wantAudio);
       } catch (err) {
         this.onEvent({
           event: "audio_device_warning",
-          message: `Could not preselect microphone: ${err?.message || String(err)}`,
+          message: `Could not set microphone state: ${err?.message || String(err)}`,
         });
       }
-    }
+      if (wantAudio && this.audioDeviceId && !this.customAudioStream) {
+        try {
+          await engine.setAudioConstraints({
+            deviceId: this.audioDeviceId,
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          });
+        } catch (err) {
+          this.onEvent({
+            event: "audio_device_warning",
+            message: `Could not preselect microphone: ${err?.message || String(err)}`,
+          });
+        }
+      }
 
-    const rtc = this.creation.rtc;
-    await engine.joinChannel(rtc.token, rtc.user_id);
-    if (this.ended) throw new Error("Vidu session was stopped.");
+      await engine.joinChannel(rtc.token, rtc.user_id);
+      if (this.ended) throw new Error("Vidu session was stopped.");
 
-    await engine.publishLocalVideoStream(true);
-    if (this.audioEnabled) {
-      await engine.publishLocalAudioStream(true);
+      await engine.publishLocalVideoStream(true);
+      if (wantAudio) {
+        await engine.publishLocalAudioStream(true);
+      }
+    } finally {
+      restoreAudioGum();
     }
     if (portraitCapture) {
       await this._publishPortraitCamera(this.videoWidth, this.videoHeight);
@@ -532,6 +561,7 @@ export async function startViduEditing({
   videoHeight,
   audioEnabled = true,
   audioDeviceId,
+  audioStream,
   localVideo,
   outputVideo,
   onEvent,
@@ -552,6 +582,7 @@ export async function startViduEditing({
     videoHeight,
     audioEnabled,
     audioDeviceId,
+    audioStream,
     localVideo,
     outputVideo,
     onEvent,

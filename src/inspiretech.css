@@ -7023,3 +7023,453 @@ html.itc-desktop-app body {
   font-family: inherit;
   font-weight: 600;
 }
+
+/* === Mobile RVC realistic voice changer UI === */
+.itc-rvc-card {
+  margin-top: 12px;
+  padding: 13px 13px 11px;
+  border-radius: 16px;
+  background: #141922;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
+}
+
+.itc-rvc-card.is-on {
+  border-color: rgba(200, 247, 81, 0.38);
+  background: linear-gradient(165deg, rgba(200, 247, 81, 0.08), rgba(20, 25, 34, 1) 55%);
+}
+
+.itc-rvc-card-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.itc-rvc-icon-box {
+  width: 38px;
+  height: 38px;
+  border-radius: 11px;
+  background: rgba(200, 247, 81, 0.13);
+  color: #c8f751;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+}
+
+.itc-rvc-head-copy {
+  flex: 1;
+  min-width: 0;
+}
+
+.itc-rvc-title-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.itc-rvc-title-row strong {
+  font-size: 14px;
+  font-weight: 800;
+  color: #f8fafc;
+}
+
+.itc-rvc-tag {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(200, 247, 81, 0.14);
+  color: #c8f751;
+}
+
+.itc-rvc-head-copy p {
+  margin: 3px 0 0;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: #94a3b8;
+}
+
+.itc-rvc-switch {
+  position: relative;
+  width: 48px;
+  height: 28px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: #2a3342;
+  cursor: pointer;
+  padding: 0;
+  flex: 0 0 auto;
+  transition: background 0.2s ease, border-color 0.2s ease;
+}
+
+.itc-rvc-switch:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.itc-rvc-switch.is-on {
+  background: rgba(200, 247, 81, 0.85);
+  border-color: rgba(200, 247, 81, 0.95);
+}
+
+.itc-rvc-knob {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #f8fafc;
+  transition: transform 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.itc-rvc-switch.is-on .itc-rvc-knob {
+  transform: translateX(20px);
+  background: #10140a;
+}
+
+.itc-rvc-status-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-top: 10px;
+  font-size: 11.5px;
+  color: #cbd5e1;
+  line-height: 1.35;
+}
+
+.itc-rvc-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #64748b;
+  flex: 0 0 auto;
+}
+
+.itc-rvc-dot.is-live {
+  background: #4ade80;
+  box-shadow: 0 0 0 3px rgba(74, 222, 128, 0.16);
+}
+
+.itc-rvc-dot.is-warn {
+  background: #fbbf24;
+  box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.16);
+}
+
+.itc-rvc-dot.is-error {
+  background: #f87171;
+}
+
+.itc-rvc-voice-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.itc-rvc-select {
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  padding: 9px 11px;
+  border-radius: 11px;
+  background: #0f141c;
+  color: #f8fafc;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  font-size: 13px;
+  font-weight: 600;
+  font-family: inherit;
+  outline: none;
+}
+
+.itc-rvc-preview-btn {
+  min-height: 44px;
+  padding: 8px 14px;
+  border-radius: 11px;
+  border: 1px solid rgba(200, 247, 81, 0.32);
+  background: rgba(200, 247, 81, 0.1);
+  color: #d9f99d;
+  font-size: 12.5px;
+  font-weight: 700;
+  font-family: inherit;
+  cursor: pointer;
+  flex: 0 0 auto;
+}
+
+.itc-rvc-preview-btn:disabled {
+  opacity: 0.5;
+}
+
+.itc-rvc-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 9px;
+  font-size: 10.5px;
+  color: #8a96a8;
+  line-height: 1.35;
+}
+
+.itc-rvc-refresh-btn {
+  background: transparent;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #cbd5e1;
+  border-radius: 8px;
+  padding: 4px 9px;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  font-family: inherit;
+  flex: 0 0 auto;
+}
+
+.itc-rvc-error {
+  margin-top: 9px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(239, 68, 68, 0.12);
+  border: 1px solid rgba(248, 113, 113, 0.32);
+  color: #fecaca;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.itc-rvc-hint {
+  margin: 8px 0 0;
+  font-size: 11px;
+  color: #a3e635;
+  line-height: 1.4;
+}
+
+.itc-rvc-info-box {
+  margin-top: 10px;
+  padding: 10px 11px;
+  border-radius: 11px;
+  background: rgba(59, 130, 246, 0.1);
+  border: 1px solid rgba(96, 165, 250, 0.28);
+  color: #bfdbfe;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.itc-rvc-info-box.is-upgrade {
+  background: rgba(251, 191, 36, 0.1);
+  border-color: rgba(251, 191, 36, 0.3);
+  color: #fde68a;
+}
+
+.itc-rvc-info-box p {
+  margin: 0 0 8px;
+}
+
+.itc-rvc-info-box code {
+  font-size: 11px;
+  background: rgba(255, 255, 255, 0.08);
+  padding: 1px 4px;
+  border-radius: 4px;
+}
+
+.itc-rvc-credits-btn {
+  padding: 7px 12px;
+  border-radius: 9px;
+  border: none;
+  background: #fbbf24;
+  color: #111827;
+  font-weight: 800;
+  font-size: 12px;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+/* Quick toggle bar on call screens & full-screen theater */
+.itc-rvc-quick-bar {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 9px;
+  width: 100%;
+}
+
+.itc-rvc-quick-toggle {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 10px 11px;
+  border-radius: 13px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(30, 36, 48, 0.92);
+  color: #e2e8f0;
+  font-size: 12px;
+  font-weight: 700;
+  font-family: inherit;
+  cursor: pointer;
+  overflow: hidden;
+}
+
+.itc-rvc-quick-toggle span:nth-child(2) {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 1;
+  text-align: left;
+}
+
+.itc-rvc-quick-toggle.is-on {
+  background: rgba(200, 247, 81, 0.16);
+  border-color: rgba(200, 247, 81, 0.5);
+  color: #ecfccb;
+}
+
+.itc-rvc-quick-pill {
+  font-size: 9.5px;
+  font-weight: 800;
+  padding: 3px 6px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.1);
+  color: #cbd5e1;
+  flex: 0 0 auto;
+}
+
+.itc-rvc-quick-pill.is-on {
+  background: rgba(200, 247, 81, 0.85);
+  color: #10140a;
+}
+
+.itc-rvc-quick-select {
+  width: 108px;
+  max-width: 36%;
+  min-height: 40px;
+  padding: 6px 8px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: #171d27;
+  color: #f8fafc;
+  font-size: 11.5px;
+  font-weight: 600;
+  font-family: inherit;
+  flex: 0 0 auto;
+}
+
+.itc-theater-rvc-slot {
+  flex-basis: 100%;
+  width: 100%;
+  margin-bottom: 4px;
+}
+
+.itc-theater-rvc-slot .itc-rvc-quick-bar {
+  margin-bottom: 6px;
+}
+
+.itc-mobile-theater-actions {
+  flex-wrap: wrap;
+}
+
+/* ElevenLabs clone-a-voice form & success notice */
+.itc-voice-ok {
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: rgba(200, 247, 81, 0.09);
+  border: 1px solid rgba(200, 247, 81, 0.25);
+  color: #d9f99d !important;
+}
+
+.itc-voice-clone-area {
+  margin-top: 9px;
+}
+
+.itc-voice-clone-toggle {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px dashed rgba(200, 247, 81, 0.35);
+  background: rgba(200, 247, 81, 0.05);
+  color: #d9f99d;
+  font-size: 12px;
+  font-weight: 700;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.itc-voice-clone-toggle:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.itc-voice-clone-box {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px;
+  border-radius: 11px;
+  background: rgba(9, 12, 18, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.itc-voice-clone-title {
+  font-size: 12px;
+  font-weight: 800;
+  color: #f8fafc;
+}
+
+.itc-voice-clone-input,
+.itc-voice-clone-file {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: #171d27;
+  color: #f8fafc;
+  font-size: 12px;
+  font-family: inherit;
+}
+
+.itc-voice-clone-file {
+  padding: 6px 8px;
+  color: #cbd5e1;
+  font-size: 11px;
+}
+
+.itc-voice-clone-check {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  color: #cbd5e1;
+}
+
+.itc-voice-clone-hint {
+  margin: 0;
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: #94a3b8;
+}
+
+.itc-voice-clone-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.itc-voice-clone-submit {
+  flex: 1;
+  padding: 9px 12px;
+  border-radius: 9px;
+  border: none;
+  background: #c8f751;
+  color: #10140a;
+  font-weight: 800;
+  font-size: 12px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.itc-voice-clone-submit:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}

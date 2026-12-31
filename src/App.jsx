@@ -12,6 +12,8 @@ import WhatsAppWorkspace from "./WhatsAppWorkspace.jsx";
 import MessengerWorkspace from "./MessengerWorkspace.jsx";
 import ZangiWorkspace from "./ZangiWorkspace.jsx";
 import IosInstallCard from "./IosInstallCard.jsx";
+import { ElevenLabsVoiceController } from "./elevenLabsVoiceController.js";
+import { MobileVoiceCard, VoiceQuickBar } from "./MobileVoicePanel.jsx";
 import SignalWorkspace from "./SignalWorkspace.jsx";
 import ZoomWorkspace from "./ZoomWorkspace.jsx";
 import { telegramApi } from "./telegram.js";
@@ -582,6 +584,31 @@ export default function App() {
   const [callSpeakerMuted, setCallSpeakerMuted] = useState(false);
   const [callAudioState, setCallAudioState] = useState({ status: "", message: "" });
   const callAudioClientRef = useRef(null);
+  const [vcEnabled, setVcEnabled] = useState(false);
+  const [vcBusy, setVcBusy] = useState(false);
+  const [vcStatus, setVcStatus] = useState("off");
+  const [vcMessage, setVcMessage] = useState("");
+  const [vcError, setVcError] = useState("");
+  const [vcVoices, setVcVoices] = useState([]);
+  const [vcVoicesLoading, setVcVoicesLoading] = useState(false);
+  const [vcVoicesError, setVcVoicesError] = useState("");
+  const [vcSelectedVoiceId, setVcSelectedVoiceId] = useState("");
+  const [vcPreviewBusyId, setVcPreviewBusyId] = useState("");
+  const [vcPreviewPlayingId, setVcPreviewPlayingId] = useState("");
+  const [vcStatusInfo, setVcStatusInfo] = useState(null);
+  const [vcCloneBusy, setVcCloneBusy] = useState(false);
+  const [vcCloneError, setVcCloneError] = useState("");
+  const [vcCloneSuccess, setVcCloneSuccess] = useState("");
+  const vcEnabledRef = useRef(false);
+  const vcSelectedVoiceIdRef = useRef("");
+  const vcVoicesRef = useRef([]);
+  const vcCtrlRef = useRef(null);
+  const vcCallStreamRef = useRef(null);
+  const vcViduStreamRef = useRef(null);
+  const vcPreviewAudioRef = useRef(null);
+  const vcPreviewUrlRef = useRef("");
+  const vcBusyRef = useRef(false);
+  const vcHandleStateRef = useRef(null);
   const nativeCallActiveRef = useRef(false);
   const [telegramStatus, setTelegramStatus] = useState({ configured: false, connected: false, account: null });
   const [telegramContacts, setTelegramContacts] = useState([]);
@@ -2653,7 +2680,7 @@ export default function App() {
   const VOICE_WARMUP_CHECKS = 12;
   const VOICE_LEVEL_CHECK_MS = 100;
   const VOICE_SPEECH_BAND_HZ = { low: 280, high: 3500 };
-  // Real-time RVC: server-side VAD filters fan noise — do not gate sends on the client.
+  // Real-time engines handle voice gating server-side — legacy chunk path only.
   const RTC_MIC_GAIN = 2.5;
 
   // One output bus → MediaStreamDestination only. Playback during transformation
@@ -3887,7 +3914,24 @@ export default function App() {
       ? BACKGROUND_SCENES.find((scene) => scene.id === activeBackgroundSceneId) || null
       : null;
     const inNativeCallSession = nativeCallActiveRef.current || Boolean(telegramCall || whatsappCall || messengerCall);
-    const audioEnabled = inNativeCallSession ? false : (isMobileWebStudio ? mobileMicEnabled : true);
+    let customAudioStream = null;
+    if (vcEnabledRef.current) {
+      try {
+        const ctrl = ensureVoiceController();
+        const vcRes = await ctrl.enable(vcSelectedVoiceIdRef.current || undefined);
+        if (vcRes.ok) {
+          releaseVoiceViduStream();
+          vcViduStreamRef.current = ctrl.createOutputStream();
+          customAudioStream = vcViduStreamRef.current;
+        } else {
+          setVcEnabled(false);
+          vcEnabledRef.current = false;
+          setVcStatus("error");
+          setVcError(vcRes.reason || "Could not start ElevenLabs voice.");
+        }
+      } catch { /* fall back to normal mic path */ }
+    }
+    const audioEnabled = customAudioStream ? true : (inNativeCallSession ? false : (isMobileWebStudio ? mobileMicEnabled : true));
     // Mobile web studio has no local preview element, so any stream from the
     // setup "camera ready" step would contend with AliRTC's own capture.
     if (!localVideoRef.current && localStreamRef.current) {
@@ -3927,6 +3971,7 @@ export default function App() {
       videoWidth: portraitCamera ? Math.round((portraitLongSide * 9) / 16) : undefined,
       videoHeight: portraitCamera ? portraitLongSide : undefined,
       audioEnabled,
+      audioStream: customAudioStream || undefined,
       audioDeviceId: isMobileWebStudio ? undefined : selectedAudioDeviceIdRef.current || undefined,
       localVideo: localVideoRef.current,
       outputVideo: outputCaptureVideoRef.current || outputVideoRef.current,
@@ -4263,6 +4308,390 @@ export default function App() {
         )
       )}
     </div>
+  );
+
+  // === Mobile ElevenLabs voice changer (Studio lip-sync + native call audio) ===
+  vcEnabledRef.current = vcEnabled;
+  vcSelectedVoiceIdRef.current = vcSelectedVoiceId;
+  vcVoicesRef.current = vcVoices;
+
+  vcHandleStateRef.current = ({ status, message }) => {
+    if (status === "auto_off") {
+      vcEnabledRef.current = false;
+      setVcEnabled(false);
+      setVcStatus("error");
+      setVcError(message || "Voice engine stopped — switched back to your natural voice.");
+      setVcMessage("");
+      return;
+    }
+    if (status === "auth_rejected") {
+      vcEnabledRef.current = false;
+      setVcEnabled(false);
+      setVcStatus("error");
+      handleTokenRejected(message || "Your access token was rejected. Please re-enter it.");
+      return;
+    }
+    setVcStatus(status);
+    setVcMessage(message || "");
+  };
+
+  const ensureVoiceController = () => {
+    if (!vcCtrlRef.current || vcCtrlRef.current.disposed) {
+      vcCtrlRef.current = new ElevenLabsVoiceController({
+        ledgerUrl: LEDGER_URL,
+        accessToken,
+        platform: getClientPlatform(),
+        onState: (payload) => vcHandleStateRef.current?.(payload),
+      });
+    }
+    return vcCtrlRef.current;
+  };
+
+  const releaseVoiceStreamRef = (ref) => {
+    const stream = ref.current;
+    if (stream) {
+      try { vcCtrlRef.current?.releaseOutputStream(stream); } catch { /* ignore */ }
+      ref.current = null;
+    }
+  };
+
+  const releaseVoiceViduStream = () => releaseVoiceStreamRef(vcViduStreamRef);
+
+  const releaseAllVoiceStreams = () => {
+    releaseVoiceStreamRef(vcCallStreamRef);
+    releaseVoiceStreamRef(vcViduStreamRef);
+  };
+
+  const loadVoiceChangerStatus = async () => {
+    try {
+      const ctrl = ensureVoiceController();
+      const data = await ctrl.fetchStatus();
+      setVcStatusInfo(data);
+      return data;
+    } catch {
+      return null;
+    }
+  };
+
+  const loadElevenLabsVoices = async () => {
+    setVcVoicesLoading(true);
+    setVcVoicesError("");
+    try {
+      const ctrl = ensureVoiceController();
+      const { voices } = await ctrl.fetchVoices();
+      setVcVoices(voices);
+      const current = vcSelectedVoiceIdRef.current;
+      if (!current || (voices.length && !voices.some((v) => v.voice_id === current))) {
+        if (voices[0]?.voice_id) setVcSelectedVoiceId(voices[0].voice_id);
+      }
+      return { voices, error: "" };
+    } catch (e) {
+      const msg = e?.data?.voiceChanger === false
+        ? (e?.message || VOICE_UPGRADE_MESSAGE)
+        : (e?.message || "Could not load ElevenLabs voices.");
+      setVcVoicesError(msg);
+      if (e?.data?.voiceChanger === false) {
+        setVcStatusInfo((prev) => ({ ...(prev || {}), configured: true, voiceChangerAccess: false, upgradeMessage: msg }));
+      }
+      return { voices: [], error: msg };
+    } finally {
+      setVcVoicesLoading(false);
+    }
+  };
+
+  const attachVoiceToActiveCall = () => {
+    const ctrl = vcCtrlRef.current;
+    if (!ctrl || !ctrl.isCapturing() || !callAudioClientRef.current) return;
+    let stream = vcCallStreamRef.current;
+    if (!stream || !stream.getAudioTracks()[0] || stream.getAudioTracks()[0].readyState !== "live") {
+      releaseVoiceStreamRef(vcCallStreamRef);
+      stream = ctrl.createOutputStream();
+      vcCallStreamRef.current = stream;
+    }
+    if (stream) callAudioClientRef.current.setExternalMicStream(stream);
+  };
+
+  const handleToggleVoiceChanger = async (nextOn) => {
+    if (vcBusyRef.current) return;
+    if (!nextOn) {
+      setVcEnabled(false);
+      vcEnabledRef.current = false;
+      setVcError("");
+      setVcStatus("off");
+      setVcMessage("");
+      const ctrl = vcCtrlRef.current;
+      ctrl?.setBypass();
+      if (!activeAudioCallKind && !isRunningRef.current) {
+        ctrl?.stopCapture();
+        releaseAllVoiceStreams();
+      }
+      return;
+    }
+
+    vcBusyRef.current = true;
+    setVcBusy(true);
+    setVcError("");
+    setVcStatus("connecting");
+    setVcMessage("Checking ElevenLabs voice service...");
+    try {
+      const st = (await loadVoiceChangerStatus()) || vcStatusInfo;
+      if (st && st.voiceChangerAccess === false) {
+        setVcStatus("error");
+        setVcError(st.upgradeMessage || VOICE_UPGRADE_MESSAGE);
+        return;
+      }
+      if (st && st.configured === false) {
+        setVcStatus("error");
+        setVcError("ElevenLabs is not set up on the backend yet. Add ELEVENLABS_API_KEY in Railway Variables, then tap Refresh.");
+        return;
+      }
+
+      let list = vcVoicesRef.current || [];
+      if (!list.length) {
+        const fetched = await loadElevenLabsVoices();
+        list = fetched.voices;
+        if (!list.length) {
+          setVcStatus("error");
+          setVcError(fetched.error || "No ElevenLabs voices available on this account.");
+          return;
+        }
+      }
+
+      const chosen = vcSelectedVoiceIdRef.current && list.some((v) => v.voice_id === vcSelectedVoiceIdRef.current)
+        ? vcSelectedVoiceIdRef.current
+        : list[0].voice_id;
+      setVcSelectedVoiceId(chosen);
+      vcSelectedVoiceIdRef.current = chosen;
+
+      const ctrl = ensureVoiceController();
+      setVcEnabled(true);
+      vcEnabledRef.current = true;
+      const res = await ctrl.enable(chosen);
+      if (!res.ok) {
+        setVcEnabled(false);
+        vcEnabledRef.current = false;
+        setVcStatus("error");
+        setVcError(res.reason || "Could not start ElevenLabs voice changer.");
+        if (!activeAudioCallKind && !isRunningRef.current) {
+          ctrl.stopCapture();
+          releaseAllVoiceStreams();
+        }
+        return;
+      }
+      attachVoiceToActiveCall();
+    } catch (e) {
+      setVcEnabled(false);
+      vcEnabledRef.current = false;
+      setVcStatus("error");
+      setVcError(e?.message || "Could not start ElevenLabs voice changer.");
+    } finally {
+      vcBusyRef.current = false;
+      setVcBusy(false);
+    }
+  };
+
+  const handleSelectVoiceChangerVoice = (voiceId) => {
+    if (!voiceId) return;
+    setVcSelectedVoiceId(voiceId);
+    vcSelectedVoiceIdRef.current = voiceId;
+    if (vcEnabledRef.current && vcCtrlRef.current) {
+      void vcCtrlRef.current.setVoice(voiceId);
+    }
+  };
+
+  const stopVoicePreviewPlayback = () => {
+    if (vcPreviewAudioRef.current) {
+      try { vcPreviewAudioRef.current.pause(); } catch { /* ignore */ }
+      vcPreviewAudioRef.current = null;
+    }
+    if (vcPreviewUrlRef.current) {
+      try { URL.revokeObjectURL(vcPreviewUrlRef.current); } catch { /* ignore */ }
+      vcPreviewUrlRef.current = "";
+    }
+  };
+
+  const playPreviewUrl = (url, voiceId) => new Promise((resolve, reject) => {
+    stopVoicePreviewPlayback();
+    const audio = new Audio(url);
+    vcPreviewAudioRef.current = audio;
+    setVcPreviewPlayingId(voiceId);
+    audio.onended = () => {
+      if (vcPreviewAudioRef.current !== audio) { resolve(); return; }
+      setVcPreviewPlayingId("");
+      if (vcPreviewUrlRef.current) {
+        try { URL.revokeObjectURL(vcPreviewUrlRef.current); } catch { /* ignore */ }
+        vcPreviewUrlRef.current = "";
+      }
+      vcPreviewAudioRef.current = null;
+      resolve();
+    };
+    audio.onerror = () => {
+      if (vcPreviewAudioRef.current !== audio) { resolve(); return; }
+      setVcPreviewPlayingId("");
+      vcPreviewAudioRef.current = null;
+      reject(new Error("Audio preview failed to load"));
+    };
+    audio.play().catch(reject);
+  });
+
+  const handlePreviewVoiceChanger = async (voiceId) => {
+    if (!voiceId) return;
+    if (vcPreviewPlayingId === voiceId) {
+      stopVoicePreviewPlayback();
+      setVcPreviewPlayingId("");
+      return;
+    }
+    stopVoicePreviewPlayback();
+    setVcPreviewBusyId(voiceId);
+    setVcError("");
+    try {
+      const voiceObj = (vcVoicesRef.current || []).find((v) => v.voice_id === voiceId);
+      if (voiceObj?.preview_url) {
+        try {
+          await playPreviewUrl(voiceObj.preview_url, voiceId);
+          return;
+        } catch { /* preview_url expired/blocked -> fall back to TTS preview */ }
+      }
+
+      const res = await fetch(`${LEDGER_URL}/api/voice/preview-tts`, {
+        method: "POST",
+        headers: { ...authHeaders(), "Content-Type": "application/json" },
+        body: JSON.stringify({ voice_id: voiceId }),
+      });
+      if (res.status === 401) {
+        handleTokenRejected("Your access token was rejected. Please re-enter it.");
+        return;
+      }
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || `Voice preview failed (HTTP ${res.status}).`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      vcPreviewUrlRef.current = url;
+      await playPreviewUrl(url, voiceId);
+    } catch (e) {
+      setVcPreviewPlayingId("");
+      setVcError(e?.message || "Could not play voice preview.");
+    } finally {
+      setVcPreviewBusyId("");
+    }
+  };
+
+  const handleCloneVoice = async (file, name, removeBg) => {
+    if (vcCloneBusy) return { ok: false };
+    setVcCloneBusy(true);
+    setVcCloneError("");
+    setVcCloneSuccess("");
+    try {
+      const ctrl = ensureVoiceController();
+      const res = await ctrl.cloneVoice(file, name, removeBg);
+      if (!res.voice_id) throw new Error("ElevenLabs did not return a voice ID.");
+
+      setVcSelectedVoiceId(res.voice_id);
+      vcSelectedVoiceIdRef.current = res.voice_id;
+      await loadElevenLabsVoices();
+      setVcSelectedVoiceId(res.voice_id);
+      vcSelectedVoiceIdRef.current = res.voice_id;
+
+      if (vcEnabledRef.current) void ctrl.setVoice(res.voice_id);
+
+      if (res.warning) {
+        setVcCloneError(res.warning);
+        return { ok: false };
+      }
+      setVcCloneSuccess(`Cloned voice added${name ? `: ${name}` : ""} and selected!`);
+      return { ok: true };
+    } catch (e) {
+      if (e?.status === 401) {
+        handleTokenRejected("Your access token was rejected. Please re-enter it.");
+      }
+      setVcCloneError(e?.message || "Could not clone voice from that recording.");
+      return { ok: false };
+    } finally {
+      setVcCloneBusy(false);
+    }
+  };
+
+  // Link ElevenLabs voice bus stream into active native call audio, and clean up
+  // ONLY on an actual call-end transition (never stop engine on status changes).
+  const prevAudioCallKindForVoiceRef = useRef("");
+  useEffect(() => {
+    if (activeAudioCallKind) {
+      if (vcEnabled) attachVoiceToActiveCall();
+    } else if (prevAudioCallKindForVoiceRef.current) {
+      releaseVoiceStreamRef(vcCallStreamRef);
+      if (!isRunningRef.current && vcCtrlRef.current) {
+        vcCtrlRef.current.stopCapture();
+      }
+    }
+    prevAudioCallKindForVoiceRef.current = activeAudioCallKind;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeAudioCallKind, vcEnabled]);
+
+  // Load backend ElevenLabs status lazily when user enters Studio or Calling Apps.
+  useEffect(() => {
+    if (!accessToken || !isMobileWebStudio) return;
+    if (mobileWorkspace !== "studio" && mobileWorkspace !== "apps") return;
+    void (async () => {
+      const st = await loadVoiceChangerStatus();
+      if (st && st.configured !== false && st.voiceChangerAccess !== false && !(vcVoicesRef.current || []).length) {
+        void loadElevenLabsVoices();
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [accessToken, isMobileWebStudio, mobileWorkspace]);
+
+  // Dispose voice engine cleanly on token change/unmount.
+  useEffect(() => {
+    return () => {
+      try { vcCtrlRef.current?.dispose(); } catch { /* ignore */ }
+      vcCtrlRef.current = null;
+      stopVoicePreviewPlayback();
+      setVcPreviewPlayingId("");
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [accessToken]);
+
+  const renderVoiceQuickBar = (onDarkCall = false) => (
+    <VoiceQuickBar
+      enabled={vcEnabled}
+      status={vcStatus}
+      voices={vcVoices}
+      selectedVoiceId={vcSelectedVoiceId}
+      onToggle={(next) => void handleToggleVoiceChanger(next)}
+      onSelectVoice={handleSelectVoiceChangerVoice}
+      onRefresh={() => void loadElevenLabsVoices()}
+      busy={vcBusy}
+      onDarkCall={onDarkCall}
+    />
+  );
+
+  const renderVoiceCard = () => (
+    <MobileVoiceCard
+      enabled={vcEnabled}
+      status={vcStatus}
+      message={vcMessage}
+      busy={vcBusy}
+      voices={vcVoices}
+      voicesLoading={vcVoicesLoading}
+      voicesError={vcVoicesError}
+      selectedVoiceId={vcSelectedVoiceId}
+      error={vcError}
+      statusInfo={vcStatusInfo}
+      onToggle={(next) => void handleToggleVoiceChanger(next)}
+      onSelectVoice={handleSelectVoiceChangerVoice}
+      onRefreshVoices={() => { void loadVoiceChangerStatus(); void loadElevenLabsVoices(); }}
+      onPreviewVoice={(id) => void handlePreviewVoiceChanger(id)}
+      previewBusyId={vcPreviewBusyId}
+      previewPlayingId={vcPreviewPlayingId}
+      studioRunningNoBus={Boolean(isRunning && vcEnabled && !vcViduStreamRef.current)}
+      onOpenCredits={() => openMobileTab("credits")}
+      cloneBusy={vcCloneBusy}
+      cloneError={vcCloneError}
+      cloneSuccess={vcCloneSuccess}
+      onCloneVoice={handleCloneVoice}
+    />
   );
 
   const startTelegramCall = async () => {
@@ -5199,6 +5628,11 @@ export default function App() {
   };
 
   const stopTransformation = () => {
+    releaseVoiceViduStream();
+    if (!nativeCallActiveRef.current) {
+      try { vcCtrlRef.current?.stopCapture(); } catch { /* ignore */ }
+      releaseVoiceStreamRef(vcCallStreamRef);
+    }
     const viduController = viduControllerRef.current;
     viduControllerRef.current = null;
     if (viduController) {
@@ -5561,6 +5995,7 @@ export default function App() {
                   {!mobileMicEnabled && (
                     <p className="itc-mobile-setup-hint">Mic off — video-only live stream.</p>
                   )}
+                  {renderVoiceCard()}
                   {backgroundChangerAccess && (
                     <div className="itc-mobile-bg">
                       <div className="itc-mobile-bg-head">
@@ -6976,6 +7411,7 @@ export default function App() {
             aria-hidden="true"
           />
           <div className="itc-mobile-theater-actions">
+            <div className="itc-theater-rvc-slot">{renderVoiceQuickBar(false)}</div>
             <button
               type="button"
               className="itc-btn itc-btn-stop itc-mobile-theater-btn"
@@ -7144,6 +7580,7 @@ export default function App() {
               <button type="button" onClick={() => retryCallLiveTransform("telegram")}>Retry live video</button>
             </div>
           )}
+          {renderVoiceQuickBar(true)}
           {renderCallAudioButtons()}
           <button type="button" className="itc-btn itc-btn-stop itc-tg-call-end" onClick={() => void endTelegramCall()}>
             {["ended", "declined", "busy", "missed", "error"].includes(telegramCall.status) ? "Close" : "End call"}
@@ -7189,6 +7626,7 @@ export default function App() {
             </div>
           )}
           {callAppError && <div className="itc-call-share-error" style={{ marginBottom: 8 }}>{callAppError}</div>}
+          {renderVoiceQuickBar(true)}
           {renderCallAudioButtons()}
           <button type="button" className="itc-btn itc-btn-stop itc-tg-call-end" onClick={() => void endWhatsappCall()}>
             {["ended", "declined", "busy", "missed", "error"].includes(whatsappCall.status) ? "Close" : "End call"}
@@ -7234,6 +7672,7 @@ export default function App() {
             </div>
           )}
           {callAppError && <div className="itc-call-share-error" style={{ marginBottom: 8 }}>{callAppError}</div>}
+          {renderVoiceQuickBar(true)}
           {renderCallAudioButtons()}
           <button type="button" className="itc-btn itc-btn-stop itc-tg-call-end" onClick={() => void endMessengerCall()}>
             {["ended", "declined", "busy", "missed", "error"].includes(messengerCall.status) ? "Close" : "End call"}

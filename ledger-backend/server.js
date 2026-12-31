@@ -113,8 +113,15 @@ if (!VIDU_API_KEY) {
 // This converts recorded audio into a different voice while preserving the
 // original words, timing, and delivery — NOT a conversational agent, and NOT
 // the same thing as Inworld's Realtime API (which generates new LLM speech).
-const ELEVENLABS_API_KEY = process.env.ELEVENLABS_API_KEY || "";
-const ELEVENLABS_STS_MODEL_ID = process.env.ELEVENLABS_STS_MODEL_ID || "eleven_english_sts_v2";
+const ELEVENLABS_API_KEY = (process.env.ELEVENLABS_API_KEY || "").trim();
+const ELEVENLABS_API_BASE = (process.env.ELEVENLABS_API_BASE || "https://api.elevenlabs.io").trim().replace(/\/+$/, "");
+// Voice Changer v2 (eleven_voice_changer_v2) is ElevenLabs' current Speech-to-Speech model
+// (released Dec 2026; legacy eleven_english_sts_v2 / eleven_multilingual_sts_v2 remain supported).
+const ELEVENLABS_STS_MODEL_ID = (process.env.ELEVENLABS_STS_MODEL_ID || "eleven_voice_changer_v2").trim();
+// Raw 16kHz PCM output skips MP3 encoding/decoding delay; falls back to mp3_24000_48 automatically
+// if an ElevenLabs plan/endpoint rejects PCM output.
+const ELEVENLABS_OUTPUT_FORMAT = (process.env.ELEVENLABS_OUTPUT_FORMAT || "pcm_16000").trim() || "pcm_16000";
+const ELEVENLABS_PREVIEW_MODEL_ID = (process.env.ELEVENLABS_PREVIEW_MODEL_ID || "eleven_flash_v2_5").trim();
 if (!ELEVENLABS_API_KEY) {
   console.warn("\n⚠️  ELEVENLABS_API_KEY is not set — the voice changer will fail until you add it to .env\n");
 }
@@ -1075,6 +1082,7 @@ app.delete("/api/admin/tokens/:token", (req, res) => {
 app.get("/api/health", (_req, res) => {
   res.json({
     ok: true,
+    elevenLabsConfigured: Boolean(ELEVENLABS_API_KEY),
     ...getTelegramDiagnostics(),
     ...getWhatsAppDiagnostics(),
     ...getMessengerDiagnostics(),
@@ -1114,7 +1122,7 @@ app.get("/api/transactions", requireToken, (req, res) => {
 app.get("/api/voice/voices", requireToken, requireVoiceChangerAccess, async (req, res) => {
   try {
     if (!ELEVENLABS_API_KEY) return res.status(500).json({ error: "Voice changer is not configured on the server" });
-    const elevenRes = await fetch("https://api.elevenlabs.io/v1/voices", {
+    const elevenRes = await fetch(`${ELEVENLABS_API_BASE}/v1/voices`, {
       headers: { "xi-api-key": ELEVENLABS_API_KEY },
     });
     const data = await elevenRes.json();
@@ -1155,7 +1163,7 @@ app.post("/api/voice/convert", requireToken, requireVoiceChangerAccess, upload.s
     // buffering the whole clip into memory first — removes a second,
     // avoidable delay on top of that.
     const elevenRes = await fetch(
-      `https://api.elevenlabs.io/v1/speech-to-speech/${encodeURIComponent(voiceId)}/stream?output_format=mp3_44100_128&optimize_streaming_latency=4`,
+      `${ELEVENLABS_API_BASE}/v1/speech-to-speech/${encodeURIComponent(voiceId)}/stream?output_format=mp3_44100_128&optimize_streaming_latency=4`,
       {
         method: "POST",
         headers: { "xi-api-key": ELEVENLABS_API_KEY },
@@ -1182,6 +1190,267 @@ app.post("/api/voice/convert", requireToken, requireVoiceChangerAccess, upload.s
   } catch (err) {
     console.error("Voice conversion error:", err);
     res.status(500).json({ error: err.message || "Voice conversion failed" });
+  }
+});
+
+// --- Low-latency ElevenLabs Voice Changer helpers (mobile live pipeline) ------
+function formatElevenErrorDetail(payload, fallback = "ElevenLabs request failed") {
+  const d = payload?.detail ?? payload?.error ?? payload?.message;
+  if (typeof d === "string" && d.trim()) return d;
+  if (Array.isArray(d)) {
+    const parts = d.map((item) => (typeof item === "string" ? item : item?.msg || JSON.stringify(item))).filter(Boolean);
+    if (parts.length) return parts.slice(0, 4).join("; ");
+  }
+  if (d && typeof d === "object" && d.message) return String(d.message);
+  if (typeof payload === "string" && payload.trim()) return payload.trim().slice(0, 240);
+  return fallback;
+}
+
+function safeElevenFilename(name, fallback = "audio.wav") {
+  const clean = String(name || fallback).replace(/["\\\r\n]/g, "").trim();
+  return clean.slice(0, 80) || fallback;
+}
+
+// Calls the current Voice Changer stream endpoint (/v1/voice-changer/.../stream)
+// and falls back to legacy /v1/speech-to-speech/.../stream on 404/410. Also falls
+// back from raw PCM output to mp3_24000_48 if an ElevenLabs plan rejects PCM output.
+async function fetchElevenVoiceChangerStream({ voiceId, audioBuffer, fileFormat, pitchSemitones, signal }) {
+  const encVoice = encodeURIComponent(voiceId);
+  const attempt = async (basePath, outputFormat) => {
+    const form = new FormData();
+    form.append("audio", new Blob([audioBuffer], { type: "application/octet-stream" }), fileFormat === "pcm_s16le_16" ? "clip.pcm" : "clip.webm");
+    form.append("model_id", ELEVENLABS_STS_MODEL_ID);
+    if (fileFormat) form.append("file_format", fileFormat);
+    if (pitchSemitones !== undefined && pitchSemitones !== null && Number.isFinite(Number(pitchSemitones)) && ELEVENLABS_STS_MODEL_ID.includes("voice_changer_v2")) {
+      form.append("pitch_shift_semitones", String(Math.max(-24, Math.min(24, Number(pitchSemitones)))));
+    }
+    const qs = new URLSearchParams({
+      output_format: outputFormat,
+      optimize_streaming_latency: "4",
+    });
+    return fetch(`${ELEVENLABS_API_BASE}${basePath}/${encVoice}/stream?${qs.toString()}`, {
+      method: "POST",
+      headers: { "xi-api-key": ELEVENLABS_API_KEY },
+      body: form,
+      signal,
+    });
+  };
+
+  let outFormat = ELEVENLABS_OUTPUT_FORMAT;
+  let resp = await attempt("/v1/voice-changer", outFormat);
+  if (resp.status === 404 || resp.status === 410) {
+    await resp.arrayBuffer().catch(() => {});
+    resp = await attempt("/v1/speech-to-speech", outFormat);
+  }
+  if (!resp.ok && (outFormat.startsWith("pcm_") || outFormat.startsWith("ulaw_"))) {
+    const errText = await resp.text().catch(() => "");
+    if (resp.status === 400 || resp.status === 403 || /output_format|pcm|subscription|tier/i.test(errText)) {
+      outFormat = "mp3_24000_48";
+      resp = await attempt("/v1/voice-changer", outFormat);
+      if (resp.status === 404 || resp.status === 410) {
+        await resp.arrayBuffer().catch(() => {});
+        resp = await attempt("/v1/speech-to-speech", outFormat);
+      }
+    } else {
+      return { resp, outFormat, errText };
+    }
+  }
+  if (!resp.ok) {
+    const errText = await resp.text().catch(() => "");
+    return { resp, outFormat, errText };
+  }
+  return { resp, outFormat, errText: "" };
+}
+
+async function streamElevenAudioToExpress(req, res, resp, outFormat) {
+  const isPcm = outFormat.startsWith("pcm_");
+  if (isPcm) {
+    const sr = Number(outFormat.split("_")[1]) || 16000;
+    res.setHeader("Content-Type", `audio/L16; rate=${sr}; channels=1`);
+  } else {
+    res.setHeader("Content-Type", "audio/mpeg");
+  }
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("X-Accel-Buffering", "no");
+
+  const { Readable } = await import("node:stream");
+  const stream = Readable.fromWeb(resp.body);
+  stream.on("error", () => {
+    try { res.destroy(); } catch { /* ignore */ }
+  });
+  res.on("close", () => {
+    if (!res.writableEnded) {
+      try { stream.destroy(); } catch { /* ignore */ }
+    }
+  });
+  stream.pipe(res);
+}
+
+// Lightweight status for mobile ElevenLabs voice card — never leaks the API key.
+app.get("/api/voice/status", requireToken, (req, res) => {
+  res.json({
+    engine: "elevenlabs",
+    configured: Boolean(ELEVENLABS_API_KEY),
+    modelId: ELEVENLABS_STS_MODEL_ID,
+    outputFormat: ELEVENLABS_OUTPUT_FORMAT,
+    voiceChangerAccess: hasVoiceChangerAccess(req.token),
+    credits: getBalance(req.token),
+    upgradeMessage: `Voice changer requires a plan of at least ${VOICE_MIN_PURCHASE_CREDITS.toLocaleString()} credits.`,
+  });
+});
+
+const pcmBodyParser = express.raw({
+  type: ["application/octet-stream", "audio/pcm", "audio/L16", "audio/l16"],
+  limit: "256kb",
+});
+
+// Converts a raw 16kHz Int16 LE mono PCM chunk via ElevenLabs Voice Changer.
+// Streams converted audio back progressively so the browser can schedule PCM
+// samples immediately without waiting for MP3 encoding or whole-file buffering.
+app.post("/api/voice/convert-pcm", requireToken, requireVoiceChangerAccess, pcmBodyParser, async (req, res) => {
+  if (!ELEVENLABS_API_KEY) {
+    return res.status(503).json({ error: "Voice changer is not configured on the server (missing ELEVENLABS_API_KEY)." });
+  }
+  const voiceId = String(req.query.voice_id || req.query.voiceId || "").trim();
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(voiceId)) {
+    return res.status(400).json({ error: "A valid voice_id query parameter is required." });
+  }
+  const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.from(req.body || []);
+  if (rawBody.length < 640) {
+    return res.status(400).json({ error: "PCM audio body is too short." });
+  }
+  const pcmBuffer = rawBody.length % 2 ? rawBody.subarray(0, rawBody.length - 1) : rawBody;
+  const pitchRaw = req.query.pitch !== undefined ? Number(req.query.pitch) : undefined;
+  const pitchSemitones = Number.isFinite(pitchRaw) ? pitchRaw : undefined;
+
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(new Error("ElevenLabs timeout")), 25000);
+  res.on("close", () => {
+    if (!res.writableEnded) ac.abort();
+  });
+  req.on("aborted", () => ac.abort());
+
+  try {
+    const { resp, outFormat, errText } = await fetchElevenVoiceChangerStream({
+      voiceId,
+      audioBuffer: pcmBuffer,
+      fileFormat: "pcm_s16le_16",
+      pitchSemitones,
+      signal: ac.signal,
+    });
+    if (!resp.ok) {
+      console.error("ElevenLabs convert-pcm failed:", resp.status, errText.slice(0, 200));
+      let parsed = null;
+      try { parsed = JSON.parse(errText); } catch { /* plain text */ }
+      // Never forward ElevenLabs 401/403 as app 401/403 (that would log the user out).
+      const status = resp.status === 400 || resp.status === 422 || resp.status === 429 ? resp.status : 502;
+      return res.status(status).json({
+        error: resp.status === 429 ? "ElevenLabs rate/concurrency limit reached — slow down briefly." : "Voice conversion failed",
+        detail: formatElevenErrorDetail(parsed, errText.slice(0, 200) || "ElevenLabs rejected the audio clip."),
+        upstreamStatus: resp.status,
+      });
+    }
+    res.on("finish", () => clearTimeout(timer));
+    await streamElevenAudioToExpress(req, res, resp, outFormat);
+  } catch (err) {
+    clearTimeout(timer);
+    if (res.headersSent || res.writableEnded) {
+      try { res.destroy(); } catch { /* ignore */ }
+      return;
+    }
+    const isAbort = err?.name === "AbortError" || ac.signal.aborted;
+    res.status(isAbort ? 504 : 500).json({ error: isAbort ? "Voice conversion timed out." : (err?.message || "Voice conversion failed") });
+  }
+});
+
+const cloneUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 30 * 1024 * 1024 } });
+
+// Creates an Instant Voice Clone from an uploaded audio sample and adds it to
+// the ElevenLabs account's voices. Requires a paid ElevenLabs plan with IVC access.
+app.post("/api/voice/clone", requireToken, requireVoiceChangerAccess, cloneUpload.single("audio"), async (req, res) => {
+  if (!ELEVENLABS_API_KEY) {
+    return res.status(503).json({ error: "Voice changer is not configured on the server (missing ELEVENLABS_API_KEY)." });
+  }
+  if (!req.file || !req.file.buffer?.length) {
+    return res.status(400).json({ error: "Please choose an audio recording file first." });
+  }
+  const name = String(req.body?.name || "").trim().slice(0, 60) || `Voice ${new Date().toISOString().slice(0, 10)}`;
+  const removeBgNoise = req.body?.remove_background_noise === "true" || req.body?.remove_background_noise === true;
+  const description = String(req.body?.description || "Added from InspireTech mobile voice changer").trim().slice(0, 200);
+
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(new Error("Voice cloning timed out")), 180000);
+  try {
+    const form = new FormData();
+    form.append("name", name);
+    form.append("description", description);
+    form.append("files", new Blob([req.file.buffer], { type: req.file.mimetype || "audio/wav" }), safeElevenFilename(req.file.originalname, "sample.wav"));
+    form.append("remove_background_noise", removeBgNoise ? "true" : "false");
+
+    const elRes = await fetch(`${ELEVENLABS_API_BASE}/v1/voices/add`, {
+      method: "POST",
+      headers: { "xi-api-key": ELEVENLABS_API_KEY },
+      body: form,
+      signal: ac.signal,
+    });
+    clearTimeout(timer);
+    const data = await elRes.json().catch(() => ({}));
+    if (!elRes.ok) {
+      const detail = formatElevenErrorDetail(data, `ElevenLabs voice clone failed (HTTP ${elRes.status}).`);
+      // Never return 401/403 to our app client — those mean "app token rejected" in App.jsx.
+      const status = elRes.status === 400 || elRes.status === 422 ? elRes.status : 502;
+      const friendly = elRes.status === 403
+        ? `Instant voice cloning via API requires a paid ElevenLabs plan (Starter or higher). ${detail}`
+        : detail;
+      return res.status(status).json({ error: friendly, detail: friendly, upstreamStatus: elRes.status });
+    }
+    const requiresVerification = Boolean(data?.requires_verification);
+    return res.json({
+      voice_id: data?.voice_id || "",
+      name,
+      requiresVerification,
+      warning: requiresVerification
+        ? "ElevenLabs flagged this clone for verification (it may match a protected library voice). Verify it in ElevenLabs dashboard before use, or add the suggested library voice."
+        : "",
+    });
+  } catch (err) {
+    clearTimeout(timer);
+    return res.status(502).json({ error: err?.message || "Could not reach ElevenLabs to create voice clone." });
+  }
+});
+
+// Short spoken preview of any ElevenLabs voice (works for cloned voices that
+// do not have a pre-generated preview_url). Only runs on explicit Preview click.
+app.post("/api/voice/preview-tts", requireToken, requireVoiceChangerAccess, async (req, res) => {
+  if (!ELEVENLABS_API_KEY) {
+    return res.status(503).json({ error: "Voice changer is not configured on the server (missing ELEVENLABS_API_KEY)." });
+  }
+  const voiceId = String(req.body?.voice_id || "").trim();
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(voiceId)) return res.status(400).json({ error: "A valid voice_id is required." });
+  const text = String(req.body?.text || "Hello! This is how my voice sounds on your call.").trim().slice(0, 200) || "Hello!";
+
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 30000);
+  try {
+    const elRes = await fetch(`${ELEVENLABS_API_BASE}/v1/text-to-speech/${encodeURIComponent(voiceId)}/stream?output_format=mp3_24000_48`, {
+      method: "POST",
+      headers: { "xi-api-key": ELEVENLABS_API_KEY, "Content-Type": "application/json" },
+      body: JSON.stringify({ text, model_id: ELEVENLABS_PREVIEW_MODEL_ID }),
+      signal: ac.signal,
+    });
+    clearTimeout(timer);
+    if (!elRes.ok) {
+      const data = await elRes.json().catch(() => ({}));
+      const status = elRes.status === 400 || elRes.status === 422 ? elRes.status : 502;
+      return res.status(status).json({ error: formatElevenErrorDetail(data, "Could not generate voice preview.") });
+    }
+    res.setHeader("Content-Type", "audio/mpeg");
+    res.setHeader("Cache-Control", "no-store");
+    const { Readable } = await import("node:stream");
+    Readable.fromWeb(elRes.body).pipe(res);
+  } catch (err) {
+    clearTimeout(timer);
+    if (!res.headersSent) res.status(502).json({ error: err?.message || "Could not generate voice preview." });
   }
 });
 
