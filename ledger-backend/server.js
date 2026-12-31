@@ -1214,15 +1214,22 @@ function safeElevenFilename(name, fallback = "audio.wav") {
 // Calls the current Voice Changer stream endpoint (/v1/voice-changer/.../stream)
 // and falls back to legacy /v1/speech-to-speech/.../stream on 404/410. Also falls
 // back from raw PCM output to mp3_24000_48 if an ElevenLabs plan rejects PCM output.
-async function fetchElevenVoiceChangerStream({ voiceId, audioBuffer, fileFormat, pitchSemitones, signal }) {
+async function fetchElevenVoiceChangerStream({ voiceId, audioBuffer, fileFormat, removeBackgroundNoise, signal }) {
   const encVoice = encodeURIComponent(voiceId);
   const attempt = async (basePath, outputFormat) => {
     const form = new FormData();
     form.append("audio", new Blob([audioBuffer], { type: "application/octet-stream" }), fileFormat === "pcm_s16le_16" ? "clip.pcm" : "clip.webm");
     form.append("model_id", ELEVENLABS_STS_MODEL_ID);
     if (fileFormat) form.append("file_format", fileFormat);
-    if (pitchSemitones !== undefined && pitchSemitones !== null && Number.isFinite(Number(pitchSemitones)) && ELEVENLABS_STS_MODEL_ID.includes("voice_changer_v2")) {
-      form.append("pitch_shift_semitones", String(Math.max(-24, Math.min(24, Number(pitchSemitones)))));
+    // Official Voice Changer v2 rules:
+    // - pitch_shift_semitones is SINGING-ONLY (returns an error in speech mode) -> never sent on speech calls.
+    // - Explicitly pin voice_changer_mode="speech" so background music/sounds never switch to singing model.
+    // - remove_background_noise=true cleans room fan/street noise from live mic before conversion (per docs).
+    if (ELEVENLABS_STS_MODEL_ID.includes("voice_changer_v2")) {
+      form.append("voice_changer_mode", "speech");
+    }
+    if (removeBackgroundNoise !== undefined && removeBackgroundNoise !== null) {
+      form.append("remove_background_noise", removeBackgroundNoise ? "true" : "false");
     }
     const qs = new URLSearchParams({
       output_format: outputFormat,
@@ -1320,8 +1327,12 @@ app.post("/api/voice/convert-pcm", requireToken, requireVoiceChangerAccess, pcmB
     return res.status(400).json({ error: "PCM audio body is too short." });
   }
   const pcmBuffer = rawBody.length % 2 ? rawBody.subarray(0, rawBody.length - 1) : rawBody;
-  const pitchRaw = req.query.pitch !== undefined ? Number(req.query.pitch) : undefined;
-  const pitchSemitones = Number.isFinite(pitchRaw) ? pitchRaw : undefined;
+  // Noise isolation on by default for live mic (can be disabled via env ELEVENLABS_REMOVE_BG_NOISE=false
+  // or per-request query remove_bg_noise=0).
+  const envBgNoise = String(process.env.ELEVENLABS_REMOVE_BG_NOISE ?? "true").toLowerCase() !== "false";
+  const removeBackgroundNoise = req.query.remove_bg_noise !== undefined
+    ? !(req.query.remove_bg_noise === "0" || req.query.remove_bg_noise === "false")
+    : envBgNoise;
 
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(new Error("ElevenLabs timeout")), 25000);
@@ -1335,7 +1346,7 @@ app.post("/api/voice/convert-pcm", requireToken, requireVoiceChangerAccess, pcmB
       voiceId,
       audioBuffer: pcmBuffer,
       fileFormat: "pcm_s16le_16",
-      pitchSemitones,
+      removeBackgroundNoise,
       signal: ac.signal,
     });
     if (!resp.ok) {
