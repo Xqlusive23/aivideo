@@ -1022,10 +1022,12 @@ export default function App() {
 
   const refreshVideoDevices = refreshMediaDevices;
 
-  const openCameraStream = async (deviceId) => {
+  const openCameraStream = async (deviceId, { includeAudio } = {}) => {
     // During native calls, CallAudioClient owns the microphone exclusively. Camera
     // prime/open must be video-only so stopping primed tracks never resets the mic session.
-    const includeMicrophone = !nativeCallActiveRef.current && (!isMobileLayout || mobileMicEnabled);
+    const includeMicrophone = includeAudio !== undefined
+      ? includeAudio
+      : (!nativeCallActiveRef.current && (!isMobileLayout || mobileMicEnabled));
     const audio = includeMicrophone ? buildAudioConstraints(selectedAudioDeviceIdRef.current) : false;
     if (!deviceId) {
       return navigator.mediaDevices.getUserMedia({
@@ -3554,11 +3556,12 @@ export default function App() {
   // Mobile has no local preview element, so holding a getUserMedia stream until
   // Start only fights AliRTC for the camera. Acquire permission + device labels
   // inside the user gesture, then release the device immediately.
+  // Video-only: the voice changer (or call audio) may already own the mic.
   const primeMobileCamera = async () => {
     try {
       setStatus("PROVISIONING MEDIA INPUTS...");
       stopLocalVideoStream();
-      const stream = await openCameraStream(selectedVideoDeviceIdRef.current || undefined);
+      const stream = await openCameraStream(selectedVideoDeviceIdRef.current || undefined, { includeAudio: false });
       const videoTrack = stream.getVideoTracks()[0];
       const activeDeviceId = videoTrack?.getSettings?.()?.deviceId;
       const activeLabel = videoTrack?.label;
