@@ -1327,11 +1327,12 @@ app.post("/api/voice/convert-pcm", requireToken, requireVoiceChangerAccess, pcmB
     return res.status(400).json({ error: "PCM audio body is too short." });
   }
   const pcmBuffer = rawBody.length % 2 ? rawBody.subarray(0, rawBody.length - 1) : rawBody;
-  // Noise isolation on by default for live mic (can be disabled via env ELEVENLABS_REMOVE_BG_NOISE=false
-  // or per-request query remove_bg_noise=0).
-  const envBgNoise = String(process.env.ELEVENLABS_REMOVE_BG_NOISE ?? "true").toLowerCase() !== "false";
+  // Per-chunk noise isolation adds ~600ms per phrase (measured on Starter plan) — off by default because
+  // mic capture already uses echoCancellation + noiseSuppression + VAD. Enable via ELEVENLABS_REMOVE_BG_NOISE=true
+  // or per-request remove_bg_noise=1 for noisy rooms.
+  const envBgNoise = String(process.env.ELEVENLABS_REMOVE_BG_NOISE ?? "false").toLowerCase() === "true";
   const removeBackgroundNoise = req.query.remove_bg_noise !== undefined
-    ? !(req.query.remove_bg_noise === "0" || req.query.remove_bg_noise === "false")
+    ? (req.query.remove_bg_noise === "1" || req.query.remove_bg_noise === "true")
     : envBgNoise;
 
   const ac = new AbortController();
